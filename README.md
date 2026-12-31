@@ -182,9 +182,9 @@ go build -o wos_mcp_go.exe .
 
 ---
 
-## 🖥️ 原生桌面客户端（`njfu wos` v1.3.0）
+## 🖥️ 原生桌面客户端（`njfu wos` v1.3.1）
 
-自 `v1.2.0` 起，本项目提供基于 **Go + Wails v2 (WebView2)** 的单文件 Windows 原生桌面客户端，并在 `v1.3.0` 更名为 **`njfu wos`**（`njfu wos.exe`）。关窗即停止本地服务并退出进程（不会常驻后台），同时保留 `--stdio` / `--no-http` / `--headless` / `--port` 命令行模式以兼容各类 MCP 客户端。
+自 `v1.2.0` 起，本项目提供基于 **Go + Wails v2 (WebView2)** 的单文件 Windows 原生桌面客户端，并在 `v1.3.0` 更名为 **`njfu wos`**（`njfu wos.exe`）。`v1.3.1` 新增 CNKI/WoS 分页与总命中数显示、修正知网检索字段映射（`关键词=KY`、`摘要=AB`、`全文=FT`）及 WoS 乱序/TLS 传输问题。关窗即停止本地服务并退出进程（不会常驻后台），同时保留 `--stdio` / `--no-http` / `--headless` / `--port` 命令行模式以兼容各类 MCP 客户端。
 
 - **多协议同端口支持（默认 `127.0.0.1:5000`）**：
   - **MCP Streamable HTTP（推荐）**：`POST / GET / DELETE /mcp`（MCP `2025-03-26`）

@@ -111,7 +111,7 @@ func exportWosPapersHandler(ctx context.Context, request mcp.CallToolRequest) (*
 		req.AddCookie(&http.Cookie{Name: k, Value: v})
 	}
 
-	httpClient := &http.Client{Timeout: 15 * time.Second}
+	httpClient := &http.Client{Timeout: 20 * time.Second, Transport: newUTLSTransport()}
 	respWos, err := httpClient.Do(req)
 	if err != nil {
 		return mcp.NewToolResultText(fmt.Sprintf("Error from Web of Science: %v", err)), nil
@@ -120,10 +120,10 @@ func exportWosPapersHandler(ctx context.Context, request mcp.CallToolRequest) (*
 	bodyBytes, _ := io.ReadAll(respWos.Body)
 
 	respStr := string(bodyBytes)
-	if len(respStr) > 500 {
-		respStr = respStr[:500] + "..."
+	if len(respStr) > 8000 {
+		respStr = respStr[:8000] + "..."
 	}
-	return mcp.NewToolResultText(fmt.Sprintf("Export format %s requested.\n\nRaw WOS API Response (truncated):\n%s", format, respStr)), nil
+	return mcp.NewToolResultText(fmt.Sprintf("Export format %s requested.\n\nRaw WOS API Response:\n%s", format, respStr)), nil
 }
 
 // getCnkiPaperDetailHandler fetches article details via search (avoids clickWord captcha on abstract page).
@@ -339,25 +339,46 @@ func searchCnkiHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.C
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	page, err := integerArg(args, "page", 1, 1, 1000)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 
 	startedAt := time.Now()
 	client := NewCnkiClient()
-	results, err := client.Search(query, searchType, limit)
-	if err != nil {
-		RecordActivity("search", "cnki", "MCP CNKI 检索失败", query, time.Since(startedAt).Milliseconds(), "error")
-		return mcp.NewToolResultText(fmt.Sprintf("Search failed: %v", err)), nil
+	var res CnkiSearchPage
+	if _, hasPage := args["page"]; !hasPage && limit > 50 {
+		items, e := client.Search(query, searchType, limit)
+		if e != nil {
+			RecordActivity("search", "cnki", "MCP CNKI 检索失败", query, time.Since(startedAt).Milliseconds(), "error")
+			return mcp.NewToolResultText(fmt.Sprintf("Search failed: %v", e)), nil
+		}
+		res = CnkiSearchPage{Results: items, Total: len(items), Page: 1, PageSize: limit, HasMore: false}
+	} else {
+		var e error
+		res, e = client.SearchPage(query, searchType, page, limit)
+		if e != nil {
+			RecordActivity("search", "cnki", "MCP CNKI 检索失败", query, time.Since(startedAt).Milliseconds(), "error")
+			return mcp.NewToolResultText(fmt.Sprintf("Search failed: %v", e)), nil
+		}
 	}
+	results := res.Results
 
 	if len(results) == 0 {
 		RecordActivity("search", "cnki", "MCP CNKI 检索: "+query, "0 条结果", time.Since(startedAt).Milliseconds(), "ok")
-		return mcp.NewToolResultText("No results found."), nil
+		return mcp.NewToolResultText(fmt.Sprintf("No results found on page %d (total=%d).", res.Page, res.Total)), nil
 	}
 
 	var out strings.Builder
-	next := make([]ToolCall, 0, len(results))
-	fmt.Fprintf(&out, "共找到 %d 条结果:\n\n", len(results))
+	next := make([]ToolCall, 0, len(results)+1)
+	if res.Total > 0 {
+		fmt.Fprintf(&out, "共命中 %d 条结果（第 %d 页，本页 %d 条，has_more=%v）:\n\n", res.Total, res.Page, len(results), res.HasMore)
+	} else {
+		fmt.Fprintf(&out, "第 %d 页返回 %d 条结果（has_more=%v）:\n\n", res.Page, len(results), res.HasMore)
+	}
+	offset := (res.Page - 1) * res.PageSize
 	for i, r := range results {
-		fmt.Fprintf(&out, "[%d] **%s**\n", i+1, r.Title)
+		fmt.Fprintf(&out, "[%d] **%s**\n", offset+i+1, r.Title)
 		fmt.Fprintf(&out, "    作者: %s\n", r.Authors)
 		fmt.Fprintf(&out, "    来源: %s | 日期: %s\n", r.Source, r.Date)
 		if r.Abstract != "" {
@@ -369,7 +390,10 @@ func searchCnkiHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.C
 		fmt.Fprintf(&out, "    URL: %s\n\n", r.URL)
 		next = append(next, ToolCall{"download_cnki_paper", map[string]any{"url": r.URL, "title": r.Title}})
 	}
-	RecordActivity("search", "cnki", "MCP CNKI 检索: "+query, fmt.Sprintf("返回 %d 条", len(results)), time.Since(startedAt).Milliseconds(), "ok")
+	if res.HasMore {
+		next = append(next, ToolCall{"search_cnki", map[string]any{"query": query, "search_type": searchType, "page": res.Page + 1, "limit": res.PageSize}})
+	}
+	RecordActivity("search", "cnki", "MCP CNKI 检索: "+query, fmt.Sprintf("第 %d 页返回 %d 条（共 %d 条）", res.Page, len(results), res.Total), time.Since(startedAt).Milliseconds(), "ok")
 	return metadataResult(out.String(), next...), nil
 }
 
@@ -522,7 +546,7 @@ func listDownloadedPapersHandler(ctx context.Context, request mcp.CallToolReques
 
 // Resource Handlers
 func getStatusResourceHandler(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
-	content := "{\"status\": \"running\", \"version\": \"pure_protocol_v1_go\"}"
+	content := fmt.Sprintf(`{"status": "running", "name": %q, "version": %q}`, appName, appVersion)
 	return []mcp.ResourceContents{
 		mcp.TextResourceContents{
 			URI:      "cnki://status",

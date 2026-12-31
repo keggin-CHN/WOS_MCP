@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,81 @@ type CnkiResult struct {
 	Filename string
 	DBName   string
 	DBCode   string
+}
+
+// CnkiSearchPage represents one paginated CNKI search response.
+type CnkiSearchPage struct {
+	Results  []CnkiResult
+	Total    int
+	Page     int
+	PageSize int
+	HasMore  bool
+}
+
+var cnkiSearchTypeMap = map[string]string{
+	"主题":  "SU",
+	"篇名":  "TI",
+	"关键词": "KY",
+	"摘要":  "AB",
+	"全文":  "FT",
+	"作者":  "AU",
+	"机构":  "AF",
+}
+
+func parseCnkiTotal(doc *goquery.Document) int {
+	if doc == nil {
+		return 0
+	}
+	reNum := regexp.MustCompile(`([\d,]+(?:\.\d+)?)\s*(万)?`)
+	parseVal := func(s string) int {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0
+		}
+		m := reNum.FindStringSubmatch(s)
+		if len(m) < 2 {
+			return 0
+		}
+		numStr := strings.ReplaceAll(m[1], ",", "")
+		val, err := strconv.ParseFloat(numStr, 64)
+		if err != nil || val < 0 {
+			return 0
+		}
+		if len(m) > 2 && m[2] == "万" {
+			val *= 10000
+		}
+		return int(val)
+	}
+	for _, sel := range []string{".pagerTitleCell em", "#countPageDiv em", ".total em"} {
+		if txt := strings.TrimSpace(doc.Find(sel).First().Text()); txt != "" {
+			if n := parseVal(txt); n > 0 {
+				return n
+			}
+		}
+	}
+	for _, sel := range []string{"input#totalCount", "input[name='totalCount']", "input#count"} {
+		if val, exists := doc.Find(sel).First().Attr("value"); exists {
+			if n := parseVal(val); n > 0 {
+				return n
+			}
+		}
+	}
+	if txt := strings.TrimSpace(doc.Find(".pagerTitleCell").First().Text()); txt != "" {
+		if n := parseVal(txt); n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func normalizeCnkiPageSize(n int) int {
+	if n <= 10 {
+		return 10
+	}
+	if n <= 20 {
+		return 20
+	}
+	return 50
 }
 
 // CnkiClient handles CNKI session management and search.
@@ -796,21 +872,53 @@ func solveClickWord(session *http.Client, ident, captchaID, returnUrl string) bo
 
 // Search performs a CNKI literature search.
 func (c *CnkiClient) Search(query, searchType string, limit int) ([]CnkiResult, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	pageSize := normalizeCnkiPageSize(limit)
+	var all []CnkiResult
+	for page := 1; len(all) < limit && page <= 10; page++ {
+		res, err := c.SearchPage(query, searchType, page, pageSize)
+		if err != nil {
+			if len(all) > 0 {
+				break
+			}
+			return nil, err
+		}
+		if len(res.Results) == 0 {
+			break
+		}
+		all = append(all, res.Results...)
+		if !res.HasMore {
+			break
+		}
+	}
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	return all, nil
+}
+
+// SearchPage executes one paginated CNKI search request and parses total hit count.
+func (c *CnkiClient) SearchPage(query, searchType string, page, pageSize int) (CnkiSearchPage, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	reqPageSize := normalizeCnkiPageSize(pageSize)
 	if err := c.ensureSession(); err != nil {
-		return nil, err
+		return CnkiSearchPage{}, err
 	}
 
-	// Serialize search POSTs process-wide (handoff doc §4.1 burst control).
+	// Serialize search POSTs process-wide (burst control).
 	throttleCnkiSearch()
 
-	stMap := map[string]string{
-		"主题": "SU",
-		"篇名": "TI",
-		"全文": "KY",
-		"作者": "AU",
-		"机构": "AF",
-	}
-	stCode, ok := stMap[searchType]
+	stCode, ok := cnkiSearchTypeMap[searchType]
 	if !ok {
 		stCode = searchType
 	}
@@ -850,17 +958,8 @@ func (c *CnkiClient) Search(query, searchType string, limit int) ([]CnkiResult, 
 	qjBytes, _ := json.Marshal(queryJSON)
 	encodedQJ := url.QueryEscape(string(qjBytes))
 
-	pageSize := 20
-	if limit <= 10 {
-		pageSize = 10
-	} else if limit <= 20 {
-		pageSize = 20
-	} else {
-		pageSize = 50
-	}
-
-	payload := fmt.Sprintf("boolSearch=true&QueryJson=%s&pageNum=1&pageSize=%d&sortField=&sortType=&dstyle=listmode&productStr=&aside=&searchFrom=%s&subject=&language=&uniplatform=&CurPage=1",
-		encodedQJ, pageSize, url.QueryEscape("资源范围：总库"))
+	payload := fmt.Sprintf("boolSearch=true&QueryJson=%s&pageNum=%d&pageSize=%d&sortField=&sortType=&dstyle=listmode&productStr=&aside=&searchFrom=%s&subject=&language=&uniplatform=&CurPage=%d",
+		encodedQJ, page, reqPageSize, url.QueryEscape("资源范围：总库"), page)
 
 	var body []byte
 	var err error
@@ -874,7 +973,7 @@ func (c *CnkiClient) Search(query, searchType string, limit int) ([]CnkiResult, 
 		}
 		req, errReq := http.NewRequest("POST", targetURL, strings.NewReader(payload))
 		if errReq != nil {
-			return nil, errReq
+			return CnkiSearchPage{}, errReq
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 		req.Header.Set("User-Agent", userAgent)
@@ -883,7 +982,7 @@ func (c *CnkiClient) Search(query, searchType string, limit int) ([]CnkiResult, 
 
 		resp, err = c.session.Do(req)
 		if err != nil {
-			return nil, err
+			return CnkiSearchPage{}, err
 		}
 
 		body, _ = io.ReadAll(resp.Body)
@@ -1002,19 +1101,20 @@ func (c *CnkiClient) Search(query, searchType string, limit int) ([]CnkiResult, 
 	}
 
 	if resp != nil && resp.StatusCode == 403 {
-		return nil, fmt.Errorf("Retry request failed with status 403")
+		return CnkiSearchPage{}, fmt.Errorf("Retry request failed with status 403")
 	}
 
 	if len(body) == 0 {
-		return nil, fmt.Errorf("empty response body")
+		return CnkiSearchPage{}, fmt.Errorf("empty response body")
 	}
 
 	doc, _ := goquery.NewDocumentFromReader(bytes.NewReader(body))
+	total := parseCnkiTotal(doc)
 	rows := doc.Find("table.result-table-list tbody tr")
 
 	var results []CnkiResult
 	rows.Each(func(i int, s *goquery.Selection) {
-		if i >= limit {
+		if len(results) >= pageSize {
 			return
 		}
 		titleElem := s.Find("td.name a")
@@ -1088,7 +1188,19 @@ func (c *CnkiClient) Search(query, searchType string, limit int) ([]CnkiResult, 
 		})
 	})
 
-	return results, nil
+	hasMore := false
+	if total > 0 {
+		hasMore = page*reqPageSize < total
+	} else {
+		hasMore = len(results) >= reqPageSize
+	}
+	return CnkiSearchPage{
+		Results:  results,
+		Total:    total,
+		Page:     page,
+		PageSize: reqPageSize,
+		HasMore:  hasMore,
+	}, nil
 }
 
 // GetArticleDetail fetches detailed info for a single article by title search.
@@ -1150,7 +1262,11 @@ func (c *CnkiClient) FetchDetailPageHTML(urlStr string) (string, error) {
 	knownCap, known := unlockedCaptcha[urlStr]
 	unlockedCaptchaMu.Unlock()
 	if known && knownCap != "" {
-		req2, _ := http.NewRequest("GET", urlStr+"&captchaId="+knownCap, nil)
+		sep := "&"
+		if !strings.Contains(urlStr, "?") {
+			sep = "?"
+		}
+		req2, _ := http.NewRequest("GET", urlStr+sep+"captchaId="+knownCap, nil)
 		req2.Header.Set("User-Agent", userAgent)
 		req2.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
 		req2.Header.Set("Referer", "https://kns.cnki.net/kns8s/defaultresult/index")

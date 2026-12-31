@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -723,163 +722,93 @@ func (a *DesktopApp) OpenLogFile() ActionResult {
 
 // --- Search & Download UI ---
 
+type SearchPageResult struct {
+	Items      []SearchPaperItem `json:"items"`
+	Total      int               `json:"total"`
+	Page       int               `json:"page"`
+	PageSize   int               `json:"page_size"`
+	TotalPages int               `json:"total_pages"`
+	HasMore    bool              `json:"has_more"`
+}
+
 func (a *DesktopApp) SearchPapers(source, query, searchType string, limit int) ([]SearchPaperItem, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	res, err := a.SearchPapersPage(source, query, searchType, 1, limit)
+	if err != nil {
+		return nil, err
+	}
+	return res.Items, nil
+}
+
+func (a *DesktopApp) SearchPapersPage(source, query, searchType string, page, pageSize int) (SearchPageResult, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return nil, errors.New("请输入检索关键词")
+		return SearchPageResult{}, errors.New("请输入检索关键词")
 	}
-	if limit <= 0 {
-		limit = 10
+	if page <= 0 {
+		page = 1
 	}
-	if limit > 30 {
-		limit = 30
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 100 {
+		pageSize = 100
 	}
 	start := time.Now()
 	if source == "wos" {
-		sid, cookies, err := ensureWosSession()
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		res, err := searchWosPage(ctx, query, page, pageSize)
 		if err != nil {
 			var chErr *AuthChallengeError
 			if errors.As(err, &chErr) && chErr.Pending != nil {
 				emitDesktopEvent("auth:challenge", chErr.Pending.ToPublic())
 			}
 			RecordActivity("search", "wos", "WoS 检索失败", query, time.Since(start).Milliseconds(), "error")
-			return nil, err
+			return SearchPageResult{}, err
 		}
-		sanitized, err := sanitizeQuery(query)
-		if err != nil {
-			return nil, err
+		out := make([]SearchPaperItem, 0, len(res.Results))
+		for _, r := range res.Results {
+			out = append(out, SearchPaperItem{
+				Title:   r.Title,
+				Authors: r.Authors,
+				Source:  r.Source,
+				Date:    r.Year,
+				DOI:     r.DOI,
+				WoSID:   r.WoSID,
+			})
 		}
-		reqURL := fmt.Sprintf("https://www.webofscience.com/api/wosnx/core/runQuerySearch?SID=%s", sid)
-		payload := map[string]any{
-			"product": "ALLDB", "searchMode": "general_semantic", "viewType": "search", "serviceMode": "summary",
-			"search": map[string]any{
-				"mode": "general_semantic", "database": "ALLDB", "disableEdit": false,
-				"query":   []map[string]any{{"rowText": fmt.Sprintf("TS=(%s)", sanitized)}},
-				"display": map[string]any{"key": "nlp", "params": map[string]any{"input": sanitized, "query_type": "Single-Term Concept"}},
-				"blending": "blended", "count": limit,
-			},
-			"retrieve": map[string]any{"first": 1, "count": limit, "history": true, "jcr": true, "sort": "relevance", "locale": "en"},
+		totalPages := 0
+		if res.Total > 0 && res.PageSize > 0 {
+			totalPages = (res.Total + res.PageSize - 1) / res.PageSize
 		}
-		data, _ := json.Marshal(payload)
-		req, _ := http.NewRequest("POST", reqURL, strings.NewReader(string(data)))
-		req.Header.Set("User-Agent", userAgent)
-		req.Header.Set("Origin", "https://www.webofscience.com")
-		req.Header.Set("Referer", "https://www.webofscience.com/wos/alldb/smart-search")
-		req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
-		req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
-		for k, v := range cookies {
-			req.AddCookie(&http.Cookie{Name: k, Value: v})
-		}
-		cli := &http.Client{Timeout: 20 * time.Second, Transport: newUTLSTransport()}
-		resp, err := cli.Do(req)
-		if err != nil {
-			RecordActivity("search", "wos", "WoS 检索异常", err.Error(), time.Since(start).Milliseconds(), "error")
-			return nil, err
-		}
-		defer resp.Body.Close()
-		var buf strings.Builder
-		bufBytes := make([]byte, 0)
-		tmp := make([]byte, 32*1024)
-		for {
-			n, rerr := resp.Body.Read(tmp)
-			if n > 0 {
-				bufBytes = append(bufBytes, tmp[:n]...)
-			}
-			if rerr != nil {
-				break
-			}
-		}
-		_ = buf
-		parsed, err := parseWosResponse(bufBytes)
-		if err != nil {
-			return nil, err
-		}
-		var out []SearchPaperItem
-		for _, item := range parsed {
-			if item["key"] != "records" {
-				continue
-			}
-			pl, ok := item["payload"].(map[string]any)
-			if !ok {
-				continue
-			}
-			for _, recI := range pl {
-				rec, ok := recI.(map[string]any)
-				if !ok {
-					continue
-				}
-				title := ""
-				if titles, ok := rec["titles"].(map[string]any); ok {
-					if ti, ok := titles["item"].(map[string]any); ok {
-						if en, ok := ti["en"].([]any); ok && len(en) > 0 {
-							if em, ok := en[0].(map[string]any); ok {
-								title, _ = em["title"].(string)
-							}
-						}
-					}
-				}
-				src := ""
-				if titles, ok := rec["titles"].(map[string]any); ok {
-					if s, ok := titles["source"].(map[string]any); ok {
-						if en, ok := s["en"].([]any); ok && len(en) > 0 {
-							if em, ok := en[0].(map[string]any); ok {
-								src, _ = em["title"].(string)
-							}
-						}
-					}
-				}
-				var authors []string
-				if names, ok := rec["names"].(map[string]any); ok {
-					if au, ok := names["author"].(map[string]any); ok {
-						if en, ok := au["en"].([]any); ok {
-							for _, aI := range en {
-								if am, ok := aI.(map[string]any); ok {
-									if ws, _ := am["wos_standard"].(string); ws != "" {
-										authors = append(authors, ws)
-									}
-								}
-							}
-						}
-					}
-				}
-				year := ""
-				if pub, ok := rec["pub_info"].(map[string]any); ok {
-					if y, ok := pub["pubyear"].(float64); ok {
-						year = fmt.Sprintf("%.0f", y)
-					} else if ys, ok := pub["pubyear"].(string); ok {
-						year = ys
-					}
-				}
-				doi, _ := rec["doi"].(string)
-				wosID, _ := rec["colluid"].(string)
-				out = append(out, SearchPaperItem{
-					Title:   title,
-					Authors: strings.Join(authors, "; "),
-					Source:  src,
-					Date:    year,
-					DOI:     doi,
-					WoSID:   wosID,
-				})
-			}
-		}
-		RecordActivity("search", "wos", "WoS 检索: "+query, fmt.Sprintf("返回 %d 条", len(out)), time.Since(start).Milliseconds(), "ok")
-		return out, nil
+		RecordActivity("search", "wos", "WoS 检索: "+query, fmt.Sprintf("第 %d 页返回 %d 条（共 %d 条）", res.Page, len(out), res.Total), time.Since(start).Milliseconds(), "ok")
+		return SearchPageResult{
+			Items:      out,
+			Total:      res.Total,
+			Page:       res.Page,
+			PageSize:   res.PageSize,
+			TotalPages: totalPages,
+			HasMore:    res.HasMore,
+		}, nil
 	}
 
 	if searchType == "" {
 		searchType = "主题"
 	}
-	res, err := cnkiClient.Search(query, searchType, limit)
+	res, err := cnkiClient.SearchPage(query, searchType, page, pageSize)
 	if err != nil {
 		var chErr *AuthChallengeError
 		if errors.As(err, &chErr) && chErr.Pending != nil {
 			emitDesktopEvent("auth:challenge", chErr.Pending.ToPublic())
 		}
 		RecordActivity("search", "cnki", "CNKI 检索失败", query, time.Since(start).Milliseconds(), "error")
-		return nil, err
+		return SearchPageResult{}, err
 	}
-	out := make([]SearchPaperItem, 0, len(res))
-	for _, r := range res {
+	out := make([]SearchPaperItem, 0, len(res.Results))
+	for _, r := range res.Results {
 		out = append(out, SearchPaperItem{
 			Title:    r.Title,
 			Authors:  r.Authors,
@@ -890,8 +819,19 @@ func (a *DesktopApp) SearchPapers(source, query, searchType string, limit int) (
 			Abstract: r.Abstract,
 		})
 	}
-	RecordActivity("search", "cnki", "CNKI 检索: "+query, fmt.Sprintf("返回 %d 条", len(out)), time.Since(start).Milliseconds(), "ok")
-	return out, nil
+	totalPages := 0
+	if res.Total > 0 && res.PageSize > 0 {
+		totalPages = (res.Total + res.PageSize - 1) / res.PageSize
+	}
+	RecordActivity("search", "cnki", "CNKI 检索: "+query, fmt.Sprintf("第 %d 页返回 %d 条（共 %d 条）", res.Page, len(out), res.Total), time.Since(start).Milliseconds(), "ok")
+	return SearchPageResult{
+		Items:      out,
+		Total:      res.Total,
+		Page:       res.Page,
+		PageSize:   res.PageSize,
+		TotalPages: totalPages,
+		HasMore:    res.HasMore,
+	}, nil
 }
 
 func (a *DesktopApp) DownloadPaperUI(source, urlStr, title, doiOrID, subfolder string) ActionResult {

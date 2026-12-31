@@ -123,6 +123,15 @@ export interface SearchPaperItem {
   abstract: string;
 }
 
+export interface SearchPageResult {
+  items: SearchPaperItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  has_more: boolean;
+}
+
 export interface LogEntry {
   id: number;
   timestamp: string;

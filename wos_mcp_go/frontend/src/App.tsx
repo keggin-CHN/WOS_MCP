@@ -122,6 +122,11 @@ export default function App() {
   const [searchSource, setSearchSource] = useState<"cnki" | "wos">("cnki");
   const [searchType, setSearchType] = useState("主题");
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchPage, setSearchPage] = useState(1);
+  const [searchPageSize, setSearchPageSize] = useState(20);
+  const [searchTotal, setSearchTotal] = useState(0);
+  const [searchTotalPages, setSearchTotalPages] = useState(0);
+  const [searchHasMore, setSearchHasMore] = useState(false);
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchPaperItem[]>([]);
   const [downloadingIdx, setDownloadingIdx] = useState<number | null>(null);
@@ -407,16 +412,25 @@ export default function App() {
     }
   }
 
-  async function handleSearch() {
+  async function handleSearch(targetPage = 1, overrideSize?: number) {
     if (!searchQuery.trim()) {
       showToast("请输入检索词", false);
       return;
     }
+    const size = overrideSize ?? searchPageSize;
     setSearchBusy(true);
     try {
-      const res = await getApp().SearchPapers(searchSource, searchQuery.trim(), searchType, 15);
-      setSearchResults(res || []);
-      showToast(`检索完成，共返回 ${(res || []).length} 条结果`, true);
+      const res = await getApp().SearchPapersPage(searchSource, searchQuery.trim(), searchType, targetPage, size);
+      setSearchResults(res?.items || []);
+      setSearchPage(res?.page || targetPage);
+      setSearchTotal(res?.total || 0);
+      setSearchTotalPages(res?.total_pages || 0);
+      setSearchHasMore(Boolean(res?.has_more));
+      const summary =
+        res?.total && res.total > 0
+          ? `共命中 ${res.total.toLocaleString()} 条，第 ${res.page} 页返回 ${(res.items || []).length} 条`
+          : `第 ${res?.page || targetPage} 页返回 ${(res?.items || []).length} 条结果`;
+      showToast(summary, true);
       await refreshCore();
     } catch (err) {
       showToast("检索失败: " + String(err), false);
@@ -1392,7 +1406,13 @@ export default function App() {
                   {(["cnki", "wos"] as const).map((src) => (
                     <button
                       key={src}
-                      onClick={() => setSearchSource(src)}
+                      onClick={() => {
+                        setSearchSource(src);
+                        if (src === "cnki" && searchPageSize > 50) {
+                          setSearchPageSize(50);
+                        }
+                        setSearchPage(1);
+                      }}
                       className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
                         searchSource === src
                           ? "bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-sm"
@@ -1406,24 +1426,41 @@ export default function App() {
                 {searchSource === "cnki" && (
                   <select
                     value={searchType}
-                    onChange={(e) => setSearchType(e.target.value)}
+                    onChange={(e) => {
+                      setSearchType(e.target.value);
+                      setSearchPage(1);
+                    }}
                     className="px-3 py-2 bg-gray-950/80 border border-white/[0.1] rounded-xl text-xs text-gray-200 focus:outline-none focus:border-blue-500"
                   >
-                    {["主题", "篇名", "作者", "全文", "机构"].map((t) => (
+                    {["主题", "篇名", "关键词", "摘要", "全文", "作者", "机构"].map((t) => (
                       <option key={t} value={t}>{t}</option>
                     ))}
                   </select>
                 )}
+                <select
+                  value={searchPageSize}
+                  onChange={(e) => {
+                    const nextSize = Number(e.target.value) || 20;
+                    setSearchPageSize(nextSize);
+                    setSearchPage(1);
+                  }}
+                  title="每页显示条数"
+                  className="px-3 py-2 bg-gray-950/80 border border-white/[0.1] rounded-xl text-xs text-gray-200 focus:outline-none focus:border-blue-500 tabular-nums"
+                >
+                  {(searchSource === "wos" ? [10, 20, 50, 100] : [10, 20, 50]).map((n) => (
+                    <option key={n} value={n}>每页 {n} 条</option>
+                  ))}
+                </select>
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleSearch()}
+                  onKeyDown={(e) => e.key === "Enter" && handleSearch(1)}
                   placeholder={searchSource === "cnki" ? "输入中文关键词，如：矢量偏振光束" : "Enter keywords, e.g., vector polarization beam"}
                   className="flex-1 min-w-[240px] px-4 py-2 bg-gray-950/80 border border-white/[0.1] rounded-xl text-sm text-gray-100 placeholder-gray-600 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
                 />
                 <button
-                  onClick={handleSearch}
+                  onClick={() => handleSearch(1)}
                   disabled={searchBusy}
                   className="inline-flex items-center gap-2 px-5 py-2 rounded-xl text-sm font-medium bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 disabled:opacity-50 text-white shadow-lg shadow-blue-600/25 transition-all"
                 >
@@ -1433,9 +1470,36 @@ export default function App() {
               </div>
 
               <div className="glass-card rounded-2xl overflow-hidden">
-                <div className="px-6 py-4 border-b border-white/[0.06] flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-gray-100">检索结果</h2>
-                  <span className="text-xs text-gray-500 tabular-nums">{searchResults.length} 条</span>
+                <div className="px-6 py-4 border-b border-white/[0.06] flex items-center justify-between flex-wrap gap-3">
+                  <div className="flex items-center gap-3">
+                    <h2 className="text-sm font-semibold text-gray-100">检索结果</h2>
+                    <span className="text-xs text-gray-400 tabular-nums">
+                      {searchTotal > 0
+                        ? `共命中 ${searchTotal.toLocaleString()} 条 · 第 ${searchPage}${searchTotalPages > 0 ? ` / ${searchTotalPages.toLocaleString()}` : ""} 页（本页 ${searchResults.length} 条）`
+                        : `本页 ${searchResults.length} 条`}
+                    </span>
+                  </div>
+                  {(searchResults.length > 0 || searchPage > 1) && (
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        disabled={searchBusy || searchPage <= 1}
+                        onClick={() => handleSearch(searchPage - 1)}
+                        className="px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-gray-200 disabled:opacity-40 transition-colors"
+                      >
+                        上一页
+                      </button>
+                      <span className="text-gray-400 font-mono tabular-nums px-1">
+                        {searchPage}{searchTotalPages > 0 ? ` / ${searchTotalPages.toLocaleString()}` : ""}
+                      </span>
+                      <button
+                        disabled={searchBusy || !searchHasMore}
+                        onClick={() => handleSearch(searchPage + 1)}
+                        className="px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-gray-200 disabled:opacity-40 transition-colors"
+                      >
+                        下一页
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <div className="divide-y divide-white/[0.04]">
                   {searchResults.length === 0 ? (
@@ -1471,6 +1535,29 @@ export default function App() {
                     ))
                   )}
                 </div>
+                {searchTotal > searchPageSize && (
+                  <div className="px-6 py-3.5 border-t border-white/[0.06] flex items-center justify-between text-xs text-gray-400">
+                    <span className="tabular-nums">
+                      第 {(searchPage - 1) * searchPageSize + 1} - {(searchPage - 1) * searchPageSize + searchResults.length} 条，共 {searchTotal.toLocaleString()} 条
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        disabled={searchBusy || searchPage <= 1}
+                        onClick={() => handleSearch(searchPage - 1)}
+                        className="px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-gray-200 disabled:opacity-40 transition-colors"
+                      >
+                        上一页
+                      </button>
+                      <button
+                        disabled={searchBusy || !searchHasMore}
+                        onClick={() => handleSearch(searchPage + 1)}
+                        className="px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-gray-200 disabled:opacity-40 transition-colors"
+                      >
+                        下一页
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}

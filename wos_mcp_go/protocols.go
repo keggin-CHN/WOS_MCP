@@ -21,7 +21,7 @@ import (
 const (
 	appName       = "njfu wos"
 	mcpServerName = "njfu-wos"
-	appVersion    = "1.3.0"
+	appVersion    = "1.3.1"
 	maxRPCBodyLen = 4 << 20 // 4 MiB
 )
 
@@ -266,6 +266,7 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 			Query      string `json:"query"`
 			SearchType string `json:"search_type"`
 			Limit      int    `json:"limit"`
+			Page       int    `json:"page"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
@@ -276,10 +277,13 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 			return
 		}
 		if req.Limit <= 0 {
-			req.Limit = 10
+			req.Limit = 20
+		}
+		if req.Page <= 0 {
+			req.Page = 1
 		}
 		toolName := "search_cnki"
-		args := map[string]any{"query": req.Query, "limit": req.Limit}
+		args := map[string]any{"query": req.Query, "limit": req.Limit, "page": req.Page}
 		if strings.EqualFold(req.Source, "wos") {
 			toolName = "search_literature"
 		} else if req.SearchType != "" {
@@ -594,7 +598,7 @@ func buildAPIDocsPayload(listenAddr string) APIDocsPayload {
 			Protocol:    "REST / JSON",
 			Method:      "POST",
 			URL:         searchURL,
-			Description: "入参: {\"source\":\"cnki|wos\",\"query\":\"关键词\",\"search_type\":\"主题\",\"limit\":10}",
+			Description: "入参: {\"source\":\"cnki|wos\",\"query\":\"关键词\",\"search_type\":\"主题\",\"limit\":20,\"page\":1}",
 		},
 		{
 			ID:          "rest-papers",

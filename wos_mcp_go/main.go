@@ -117,9 +117,10 @@ func setupServer() *server.MCPServer {
 	)
 
 	s.AddTool(mcp.NewTool("search_literature",
-		mcp.WithDescription("检索 Web of Science 文献，返回题录/摘要，不是全文。研究、综述或分析任务应筛选相关文献后主动调用 download_literature，再按 next_call 连续阅读全文。"),
+		mcp.WithDescription("检索 Web of Science 文献，返回题录/摘要、总命中数与分页信息，不是全文。研究、综述或分析任务应筛选相关文献后主动调用 download_literature，再按 next_call 连续阅读全文。"),
 		mcp.WithString("query", mcp.Required(), mcp.Description("The search query string")),
-		mcp.WithNumber("limit", mcp.Description("Number of results to return (default 10)")),
+		mcp.WithNumber("limit", mcp.Description("每页返回数量（默认 10，最大 100）")),
+		mcp.WithNumber("page", mcp.Description("页码，从 1 开始（默认 1）")),
 	), searchLiteratureHandler)
 
 	s.AddTool(mcp.NewTool("get_wos_paper_details",
@@ -128,10 +129,11 @@ func setupServer() *server.MCPServer {
 	), getWosPaperDetailsHandler)
 
 	s.AddTool(mcp.NewTool("search_cnki",
-		mcp.WithDescription("检索知网文献，返回题录/摘要，不是全文。研究、综述或分析任务应筛选相关论文后主动调用 download_cnki_paper，再按 next_call 连续阅读全文。"),
+		mcp.WithDescription("检索知网文献，返回题录/摘要、总命中数与分页信息，不是全文。研究、综述或分析任务应筛选相关论文后主动调用 download_cnki_paper，再按 next_call 连续阅读全文。"),
 		mcp.WithString("query", mcp.Required(), mcp.Description("Search query")),
-		mcp.WithString("search_type", mcp.Description("搜索类型：主题/篇名/作者/关键词，默认主题")),
-		mcp.WithNumber("limit", mcp.Description("Number of results to return")),
+		mcp.WithString("search_type", mcp.Description("搜索类型：主题/篇名/关键词/摘要/全文/作者/机构，默认主题")),
+		mcp.WithNumber("limit", mcp.Description("每页返回数量（默认 10，知网单页支持 10/20/50；传入 >50 时按分页自动汇总上限 100）")),
+		mcp.WithNumber("page", mcp.Description("页码，从 1 开始（默认 1）")),
 	), searchCnkiHandler)
 
 	s.AddTool(mcp.NewTool("download_literature",
@@ -334,178 +336,47 @@ func searchLiteratureHandler(ctx context.Context, request mcp.CallToolRequest) (
 		return mcp.NewToolResultError("query is required"), nil
 	}
 
-	query, err := sanitizeQuery(query)
+	limit, err := integerArg(args, "limit", 10, 1, 100)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	page, err := integerArg(args, "page", 1, 1, 1000)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	limitF, ok := args["limit"].(float64)
-	limit := 10
-	if ok && limitF > 0 {
-		limit = int(limitF)
-		if limit > 100 {
-			limit = 100
-		}
-	}
-
-	log.Printf("[MCP] search_literature called: query=%q, limit=%d\n", query, limit)
+	log.Printf("[MCP] search_literature called: query=%q, page=%d, limit=%d\n", query, page, limit)
 	startedAt := time.Now()
 
-	sid, cookies, err := ensureWosSession()
+	res, err := searchWosPage(ctx, query, page, limit)
 	if err != nil {
-		log.Printf("[MCP Error] search_literature ensureWosSession failed: %v\n", err)
+		log.Printf("[MCP Error] search_literature failed: %v\n", err)
 		RecordActivity("search", "wos", "MCP WoS 检索失败", query, time.Since(startedAt).Milliseconds(), "error")
-		return mcp.NewToolResultError(fmt.Sprintf("Session error: %v", err)), nil
-	}
-
-	url := fmt.Sprintf("https://www.webofscience.com/api/wosnx/core/runQuerySearch?SID=%s", sid)
-	payload := map[string]interface{}{
-		"product":     "ALLDB",
-		"searchMode":  "general_semantic",
-		"viewType":    "search",
-		"serviceMode": "summary",
-		"search": map[string]interface{}{
-			"mode":        "general_semantic",
-			"database":    "ALLDB",
-			"disableEdit": false,
-			"query":       []map[string]interface{}{{"rowText": fmt.Sprintf("TS=(%s)", query)}},
-			"display":     map[string]interface{}{"key": "nlp", "params": map[string]interface{}{"input": query, "query_type": "Single-Term Concept"}},
-			"blending":    "blended",
-			"count":       limit,
-		},
-		"retrieve": map[string]interface{}{
-			"first":     1,
-			"count":     limit,
-			"history":   true,
-			"jcr":       true,
-			"sort":      "relevance",
-			"analyzes":  []string{"TP.Value.6"},
-			"trueCount": false,
-			"locale":    "en",
-		},
-	}
-
-	data, _ := json.Marshal(payload)
-	req, _ := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(data))
-	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Origin", "https://www.webofscience.com")
-	req.Header.Set("Referer", "https://www.webofscience.com/wos/alldb/smart-search")
-	req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
-	req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
-	for k, v := range cookies {
-		req.AddCookie(&http.Cookie{Name: k, Value: v})
-	}
-
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
-	parsedData, err := parseWosResponse(body)
-	if err != nil {
-		return mcp.NewToolResultError("Failed to parse WOS response"), nil
+	if len(res.Results) == 0 {
+		return mcp.NewToolResultText(fmt.Sprintf("Found 0 records on page %d. Total reported: %d", page, res.Total)), nil
 	}
 
-	var recordsData map[string]interface{}
-	var searchInfo map[string]interface{}
-	for _, item := range parsedData {
-		if key, ok := item["key"].(string); ok {
-			if key == "records" {
-				if pl, ok := item["payload"].(map[string]interface{}); ok {
-					recordsData = pl
-				}
-			} else if key == "searchInfo" {
-				if pl, ok := item["payload"].(map[string]interface{}); ok {
-					searchInfo = pl
-				}
-			}
-		}
-	}
-
-	totalResults := 0
-	if searchInfo != nil {
-		if tr, ok := searchInfo["RecordsFound"].(float64); ok {
-			totalResults = int(tr)
-		}
-	}
-
-	if len(recordsData) == 0 {
-		return mcp.NewToolResultText(fmt.Sprintf("Found 0 records. Total reported: %d", totalResults)), nil
-	}
-
-	out := fmt.Sprintf("Found **%d** results in WoS.\n\n| # | Title | Authors | Source | Year | DOI | WoS ID |\n|---|-------|---------|--------|------|-----|--------|\n", totalResults)
-
-	i := 1
-	var next []ToolCall
-	for _, recI := range recordsData {
-		rec, ok := recI.(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		title := ""
-		if titles, ok := rec["titles"].(map[string]interface{}); ok {
-			if item, ok := titles["item"].(map[string]interface{}); ok {
-				if en, ok := item["en"].([]interface{}); ok && len(en) > 0 {
-					if enM, ok := en[0].(map[string]interface{}); ok {
-						title, _ = enM["title"].(string)
-					}
-				}
-			}
-		}
-
-		authors := ""
-		if names, ok := rec["names"].(map[string]interface{}); ok {
-			if author, ok := names["author"].(map[string]interface{}); ok {
-				if en, ok := author["en"].([]interface{}); ok {
-					for _, aI := range en {
-						if aM, ok := aI.(map[string]interface{}); ok {
-							wosStd, _ := aM["wos_standard"].(string)
-							authors += wosStd + "; "
-						}
-					}
-				}
-			}
-		}
-
-		source := ""
-		if titles, ok := rec["titles"].(map[string]interface{}); ok {
-			if src, ok := titles["source"].(map[string]interface{}); ok {
-				if en, ok := src["en"].([]interface{}); ok && len(en) > 0 {
-					if enM, ok := en[0].(map[string]interface{}); ok {
-						source, _ = enM["title"].(string)
-					}
-				}
-			}
-		}
-
-		year := ""
-		if pub, ok := rec["pub_info"].(map[string]interface{}); ok {
-			if y, ok := pub["pubyear"].(float64); ok {
-				year = fmt.Sprintf("%.0f", y)
-			} else if yStr, ok := pub["pubyear"].(string); ok {
-				year = yStr
-			}
-		}
-
-		doi, _ := rec["doi"].(string)
-		wosId, _ := rec["colluid"].(string)
-
-		out += fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %s |\n", i, title, authors, source, year, doi, wosId)
-		identifier := doi
+	out := fmt.Sprintf("Found **%d** total results in WoS (page **%d**, showing **%d**, has_more=%v).\n\n| # | Title | Authors | Source | Year | DOI | WoS ID |\n|---|-------|---------|--------|------|-----|--------|\n", res.Total, res.Page, len(res.Results), res.HasMore)
+	next := make([]ToolCall, 0, len(res.Results)+1)
+	offset := (res.Page - 1) * res.PageSize
+	for idx, rec := range res.Results {
+		out += fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %s |\n", offset+idx+1, rec.Title, rec.Authors, rec.Source, rec.Year, rec.DOI, rec.WoSID)
+		identifier := rec.DOI
 		if identifier == "" {
-			identifier = wosId
+			identifier = rec.WoSID
 		}
 		if identifier != "" {
 			next = append(next, ToolCall{"download_literature", map[string]any{"doi_or_wosid": identifier}})
 		}
-		i++
+	}
+	if res.HasMore {
+		next = append(next, ToolCall{"search_literature", map[string]any{"query": query, "page": res.Page + 1, "limit": res.PageSize}})
 	}
 
-	RecordActivity("search", "wos", "MCP WoS 检索: "+query, fmt.Sprintf("返回 %d 条（共 %d 条）", i-1, totalResults), time.Since(startedAt).Milliseconds(), "ok")
+	RecordActivity("search", "wos", "MCP WoS 检索: "+query, fmt.Sprintf("第 %d 页返回 %d 条（共 %d 条）", res.Page, len(res.Results), res.Total), time.Since(startedAt).Milliseconds(), "ok")
 	return metadataResult(out, next...), nil
 }
 
@@ -562,7 +433,7 @@ func getWosPaperDetailsHandler(ctx context.Context, request mcp.CallToolRequest)
 		req.AddCookie(&http.Cookie{Name: k, Value: v})
 	}
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: 15 * time.Second, Transport: newUTLSTransport()}
 	resp, err := client.Do(req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil

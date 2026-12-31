@@ -6,6 +6,7 @@ import type {
   LogEntry,
   PaperReadResult,
   SandboxFileInfo,
+  SearchPageResult,
   SearchPaperItem,
   SettingsPayload,
   SnapshotResult,
@@ -44,6 +45,13 @@ interface DesktopAppBinding {
     searchType: string,
     limit: number
   ): Promise<SearchPaperItem[]>;
+  SearchPapersPage(
+    source: string,
+    query: string,
+    searchType: string,
+    page: number,
+    pageSize: number
+  ): Promise<SearchPageResult>;
   DownloadPaperUI(
     source: string,
     urlStr: string,
