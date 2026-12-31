@@ -1,12 +1,19 @@
 {
   "$schema": "https://wails.io/schemas/config.v2.json",
-  "name": "WOS_MCP_Client",
-  "outputfilename": "WOS_MCP_Client",
+  "name": "njfu-wos",
+  "outputfilename": "njfu wos",
   "frontend:install": "npm install",
   "frontend:build": "npm run build",
   "frontend:dev:watcher": "npm run dev",
   "frontend:dev:serverUrl": "auto",
   "author": {
     "name": "keggin-CHN"
+  },
+  "info": {
+    "companyName": "njfu wos",
+    "productName": "njfu wos",
+    "productVersion": "1.3.0",
+    "copyright": "",
+    "comments": "njfu wos"
   }
 }

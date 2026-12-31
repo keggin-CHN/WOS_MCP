@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -109,8 +110,8 @@ func backgroundMaintainer() {
 
 func setupServer() *server.MCPServer {
 	s := server.NewMCPServer(
-		"Academic_WoS_CNKI",
-		"1.1.0",
+		mcpServerName,
+		appVersion,
 		server.WithToolCapabilities(true),
 		server.WithInstructions(academicReadingInstructions),
 	)
@@ -215,12 +216,30 @@ func setupServer() *server.MCPServer {
 func main() {
 	forceStdio := false
 	forceHeadless := false
-	for _, arg := range os.Args[1:] {
+	noHTTP := false
+	overridePort := 0
+	for i := 1; i < len(os.Args); i++ {
+		arg := os.Args[i]
 		switch arg {
 		case "--stdio":
 			forceStdio = true
 		case "--headless":
 			forceHeadless = true
+		case "--no-http":
+			noHTTP = true
+		case "--port":
+			if i+1 < len(os.Args) {
+				if p, err := strconv.Atoi(os.Args[i+1]); err == nil && p > 0 && p <= 65535 {
+					overridePort = p
+				}
+				i++
+			}
+		case "--version", "-v":
+			fmt.Printf("%s v%s\n", appName, appVersion)
+			return
+		case "--help", "-h":
+			fmt.Printf("%s v%s\n\nUsage:\n  %s [flags]\n\nFlags:\n  --stdio      Run MCP over stdin/stdout\n  --no-http    Disable HTTP listener in --stdio mode (lightweight)\n  --headless   Run multi-protocol HTTP server without GUI (/mcp, /sse, /jsonrpc, /api/*)\n  --port N     Override HTTP listening port\n  --version    Show version\n", appName, appVersion, filepath.Base(os.Args[0]))
+			return
 		}
 	}
 
@@ -236,35 +255,32 @@ func main() {
 			log.SetOutput(&logRingWriter{underlying: os.Stderr})
 		}
 
-		cfg := LoadConfig()
-		port := getInt(cfg, "port", 5000)
-		listenPublic, _ := cfg["listen_public"].(bool)
-		host := "127.0.0.1"
-		if listenPublic {
-			host = "0.0.0.0"
-		}
-		addr := fmt.Sprintf("%s:%d", host, port)
-
-		log.Printf("[Main] Running in headless/stdio MCP mode (SSE on %s)\n", addr)
 		go backgroundMaintainer()
-		go func() {
-			for {
-				log.Printf("[SSE] Starting SSE server on %s\n", addr)
-				sseServer := server.NewSSEServer(setupServer())
-				if err := sseServer.Start(addr); err != nil {
-					log.Printf("[SSE] Server error: %v. Restarting in 2s...\n", err)
-					time.Sleep(2 * time.Second)
+
+		if !noHTTP {
+			addr, host, _, listenPublic := configuredListenAddr()
+			hasOverride := false
+			if overridePort > 0 {
+				addr = fmt.Sprintf("%s:%d", host, overridePort)
+				hasOverride = true
+			}
+			if err := mcpHTTPManager.StartWithAddr(addr, listenPublic, hasOverride); err != nil {
+				if forceStdio || isPiped {
+					log.Printf("[Main] HTTP listener unavailable on %s (%v); continuing in stdio-only mode.\n", addr, err)
 				} else {
-					break
+					log.Fatalf("[Main] Failed to start HTTP server on %s: %v\n", addr, err)
 				}
 			}
-		}()
+		} else {
+			log.Println("[Main] Running in lightweight stdio-only mode (--no-http).")
+		}
 
 		if forceStdio || isPiped {
 			log.Println("[Stdio] Starting MCP server on stdio...")
-			if err := server.ServeStdio(setupServer()); err != nil {
+			if err := server.ServeStdio(sharedMCPServer()); err != nil {
 				log.Printf("[Stdio] Stdio session ended: %v\n", err)
 			}
+			_ = mcpHTTPManager.Stop()
 			return
 		}
 
@@ -272,6 +288,7 @@ func main() {
 		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 		<-sigChan
 		log.Println("[Main] Server shutting down.")
+		_ = mcpHTTPManager.Stop()
 		return
 	}
 

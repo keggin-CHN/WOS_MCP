@@ -1,5 +1,6 @@
 import type {
   ActionResult,
+  APIDocsPayload,
   AuthStatusResult,
   DashboardData,
   LogEntry,
@@ -53,6 +54,7 @@ interface DesktopAppBinding {
   GetLogs(limit: number): Promise<LogEntry[]>;
   ClearLogs(): Promise<void>;
   GetMCPConfigs(): Promise<Record<string, string>>;
+  GetAPIDocs(): Promise<APIDocsPayload>;
 }
 
 declare global {

@@ -155,6 +155,7 @@ func TestIsCasDoubleSubmitSmsCodePage(t *testing.T) {
 		</form>
 		<script>
 			$.post(contextPath + "/smsLogin/sendSms", { request_username: phone });
+			$.post(contextPath + "/smsLogin/sendSms_double", { request_username: username, type: "1" });
 		</script>
 	</body></html>`
 	doc := parseDocString(html)
@@ -163,10 +164,29 @@ func TestIsCasDoubleSubmitSmsCodePage(t *testing.T) {
 	}
 	client := NewWosLoginClient("20230001", "pw")
 	p := buildDynamicPending(client, "https://uia.njfu.edu.cn/authserver/login", doc)
-	if p.CodeField != "smsCode" || p.EventID != "doubleSubmit" || p.Phone != "138****1234" {
-		t.Fatalf("unexpected pending doubleSubmit metadata: field=%s event=%s phone=%s", p.CodeField, p.EventID, p.Phone)
+	if p.CodeField != "smsCode" || p.EventID != "doubleSubmit" || p.Phone != "138****1234" || p.DoubleType != "1" {
+		t.Fatalf("unexpected pending doubleSubmit metadata: field=%s event=%s phone=%s type=%s", p.CodeField, p.EventID, p.Phone, p.DoubleType)
 	}
-	if p.SendURL != "https://uia.njfu.edu.cn/authserver/smsLogin/sendSms" {
-		t.Fatalf("expected extracted SendURL, got: %q", p.SendURL)
+	if p.SendURL != "https://uia.njfu.edu.cn/authserver/smsLogin/sendSms_double" {
+		t.Fatalf("expected sendSms_double endpoint, got: %q", p.SendURL)
+	}
+}
+
+func TestExtractDoubleAuthSendURLSkipsLoginTabSendSms(t *testing.T) {
+	html := `<html><body>
+		<form id="fm1" action="/authserver/login" method="post">
+			<input type="text" name="smsCode" value="" />
+			<input type="hidden" name="execution" value="e1s2" />
+			<input type="hidden" name="_eventId" value="doubleSubmit" />
+		</form>
+		<script>
+			$.post(contextPath + "/smsLogin/sendSms", { request_username: phone });
+		</script>
+	</body></html>`
+	doc := parseDocString(html)
+	client := NewWosLoginClient("20230001", "pw")
+	p := buildDynamicPending(client, "https://uia.njfu.edu.cn/authserver/login", doc)
+	if p.SendURL != "https://uia.njfu.edu.cn/authserver/smsLogin/sendSms_double" {
+		t.Fatalf("must fallback to sendSms_double instead of /smsLogin/sendSms, got: %q", p.SendURL)
 	}
 }

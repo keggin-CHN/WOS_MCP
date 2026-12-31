@@ -60,6 +60,7 @@ type PendingAuthSession struct {
 	CodeField    string
 	EventID      string
 	Phone        string
+	DoubleType   string
 	SendURL      string
 	SendParams   map[string]string
 	Fields       url.Values
@@ -155,7 +156,7 @@ func (p *PendingAuthSession) ToPublic() *AuthChallenge {
 	if p.ContinueAll {
 		svc = "all"
 	}
-	needPhone := p.Kind == ChallengeDynamic && p.EventID == "doubleSubmit" && strings.TrimSpace(p.Phone) == ""
+	needPhone := false
 	return &AuthChallenge{
 		ID:              p.ID,
 		Service:         svc,
@@ -376,7 +377,9 @@ func findCasDynamicCodeForm(doc *goquery.Document) (*goquery.Selection, string) 
 	}
 	if form := doc.Find("form#casDynamicLoginForm"); form.Length() > 0 {
 		field := "dynamicCode"
-		if form.Find("input[name='smscode']").Length() > 0 && form.Find("input[name='dynamicCode']").Length() == 0 {
+		if form.Find("input[name='smsCode']").Length() > 0 && form.Find("input[name='dynamicCode']").Length() == 0 {
+			field = "smsCode"
+		} else if form.Find("input[name='smscode']").Length() > 0 && form.Find("input[name='dynamicCode']").Length() == 0 {
 			field = "smscode"
 		}
 		return form.First(), field
@@ -406,14 +409,16 @@ func findCasDynamicCodeForm(doc *goquery.Document) (*goquery.Selection, string) 
 	return found, fieldName
 }
 
-var ajaxSendURLRe = regexp.MustCompile(`(?i)(?:contextPath\s*\+\s*["']|["'])((?:/authserver)?/[^"'\s]*(?:sendSms|sendDouble|doubleAuth|sendCode|getDynamicCode|smsCode|sendMsg)[^"'\s]*)["']`)
+var ajaxSendURLRe = regexp.MustCompile(`(?i)(?:contextPath\s*\+\s*["']|["'])((?:/authserver)?/[^"'\s]*(?:sendSms_double|sendSms|sendDouble|doubleAuth|sendCode|getDynamicCode|sendMsg)[^"'\s]*)["']`)
 
 // extractDoubleAuthSendURL inspects inline scripts on the CAS doubleSubmit page
 // to locate the exact SMS dispatch endpoint used by this CAS deployment.
+// Never pick /smsLogin/sendSms (the SMS-login tab endpoint) for double-factor 2FA.
 func extractDoubleAuthSendURL(pageURL string, doc *goquery.Document) string {
 	if doc == nil {
 		return ""
 	}
+	var fallback string
 	var chosen string
 	doc.Find("script:not([src])").EachWithBreak(func(_ int, s *goquery.Selection) bool {
 		matches := ajaxSendURLRe.FindAllStringSubmatch(s.Text(), -1)
@@ -425,12 +430,22 @@ func extractDoubleAuthSendURL(pageURL string, doc *goquery.Document) string {
 			if strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "/authserver/") {
 				path = "/authserver" + path
 			}
-			chosen = resolveAction(pageURL, path)
-			return false
+			full := resolveAction(pageURL, path)
+			lower := strings.ToLower(path)
+			if strings.Contains(lower, "sendsms_double") || strings.Contains(lower, "senddouble") || strings.Contains(lower, "doubleauth") {
+				chosen = full
+				return false
+			}
+			if !strings.HasSuffix(lower, "/sendsms") && fallback == "" {
+				fallback = full
+			}
 		}
 		return true
 	})
-	return chosen
+	if chosen != "" {
+		return chosen
+	}
+	return fallback
 }
 
 func isCasDynamicCodePage(pageURL string, doc *goquery.Document) bool {
@@ -438,8 +453,18 @@ func isCasDynamicCodePage(pageURL string, doc *goquery.Document) bool {
 	if err != nil || !strings.EqualFold(u.Hostname(), "uia.njfu.edu.cn") {
 		return false
 	}
-	form, _ := findCasDynamicCodeForm(doc)
-	return form != nil
+	if form, _ := findCasDynamicCodeForm(doc); form != nil {
+		return true
+	}
+	if doc != nil && findCasLoginForm(doc) == nil {
+		htmlStr, _ := doc.Html()
+		if strings.Contains(htmlStr, "doubleExecutionKey") ||
+			strings.Contains(htmlStr, "login_double.js") ||
+			(strings.Contains(htmlStr, "二次认证") && strings.Contains(htmlStr, "sendSms_double")) {
+			return true
+		}
+	}
+	return false
 }
 
 // describeCASPageForLog produces a redacted diagnostic summary of an unexpected
@@ -615,72 +640,67 @@ func (c *WosLoginClient) fetchCaptchaImage(pageURL string) (string, error) {
 }
 
 // sendDynamicCodeOnPending calls the appropriate NJFU CAS SMS/dynamic-code
-// dispatch endpoint (doubleSubmit/smsLogin/sendSms or legacy getDynamicCode.do)
-// using the live pending HTTP session.
+// dispatch endpoint using the live pending HTTP session:
+//   - Modern doubleSubmit / smsCode 2FA: POST /authserver/smsLogin/sendSms_double
+//     with request_username=<studentID> and type=<form type, default "1">
+//   - Legacy casDynamicLoginForm: POST /authserver/getDynamicCode.do
+//     with userName=<studentID> and authCodeTypeName=reAuthDynamicCodeType
 func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok bool, msg string, mobile string, err error) {
 	if p == nil || p.Client == nil {
 		return false, "", "", errors.New("当前没有待处理的二次验证会话")
 	}
 
-	phone := strings.TrimSpace(phoneOverride)
-	if phone == "" {
-		phone = strings.TrimSpace(p.Phone)
-	}
-	if phone != "" {
+	username := strings.TrimSpace(p.Client.username)
+	if phone := strings.TrimSpace(phoneOverride); phone != "" && p.Phone == "" {
 		p.Phone = phone
 	}
+	displayPhone := strings.TrimSpace(p.Phone)
 
-	// Build candidate endpoints depending on the form type discovered on step 3.
+	doubleType := strings.TrimSpace(p.DoubleType)
+	if doubleType == "" {
+		doubleType = strings.TrimSpace(p.Fields.Get("type"))
+	}
+	if doubleType == "" {
+		doubleType = "1"
+	}
+
+	isDoubleFactor := p.EventID == "doubleSubmit" || p.CodeField == "smsCode" || p.CodeField == "smscode" ||
+		strings.Contains(strings.ToLower(p.SendURL), "sendsms_double")
+
 	type candidate struct {
 		endpoint string
 		data     url.Values
-		mode     string // "sms" or "dynamic"
+		mode     string // "sendSms_double" or "dynamic"
+		referer  string
 	}
 	var cands []candidate
-	if p.SendURL != "" {
+
+	if isDoubleFactor {
+		endpoint := "https://uia.njfu.edu.cn/authserver/smsLogin/sendSms_double"
+		if strings.Contains(strings.ToLower(p.SendURL), "sendsms_double") ||
+			strings.Contains(strings.ToLower(p.SendURL), "senddouble") ||
+			strings.Contains(strings.ToLower(p.SendURL), "doubleauth") {
+			endpoint = p.SendURL
+		}
 		d := url.Values{}
-		if phone != "" {
-			d.Set("request_username", phone)
-			d.Set("phone", phone)
-			d.Set("mobile", phone)
+		d.Set("request_username", username)
+		d.Set("type", doubleType)
+		ref := p.PageURL
+		if ref == "" {
+			ref = "https://uia.njfu.edu.cn/authserver/login"
 		}
-		d.Set("username", strings.TrimSpace(p.Client.username))
-		d.Set("userName", strings.TrimSpace(p.Client.username))
-		if lt := strings.TrimSpace(p.Fields.Get("loginType")); lt != "" {
-			d.Set("loginType", lt)
-		}
-		if tp := strings.TrimSpace(p.Fields.Get("type")); tp != "" {
-			d.Set("type", tp)
-		}
-		d.Set("isEn", "false")
-		cands = append(cands, candidate{p.SendURL, d, "sms"})
-	}
-	if p.EventID == "doubleSubmit" || p.CodeField == "smsCode" || p.CodeField == "smscode" {
-		d := url.Values{}
-		targetUser := phone
-		if targetUser == "" {
-			targetUser = strings.TrimSpace(p.Client.username)
-		}
-		d.Set("request_username", targetUser)
-		if phone != "" {
-			d.Set("phone", phone)
-		}
-		d.Set("username", strings.TrimSpace(p.Client.username))
-		d.Set("userName", strings.TrimSpace(p.Client.username))
-		if lt := strings.TrimSpace(p.Fields.Get("loginType")); lt != "" {
-			d.Set("loginType", lt)
-		}
-		if tp := strings.TrimSpace(p.Fields.Get("type")); tp != "" {
-			d.Set("type", tp)
-		}
-		d.Set("isEn", "false")
-		cands = append(cands, candidate{"https://uia.njfu.edu.cn/authserver/smsLogin/sendSms", d, "sms"})
+		cands = append(cands, candidate{endpoint: endpoint, data: d, mode: "sendSms_double", referer: ref})
 	}
 
 	dyn := url.Values{}
-	dyn.Set("userName", strings.TrimSpace(p.Client.username))
+	dyn.Set("userName", username)
 	dyn.Set("authCodeTypeName", "reAuthDynamicCodeType")
-	cands = append(cands, candidate{"https://uia.njfu.edu.cn/authserver/getDynamicCode.do", dyn, "dynamic"})
+	cands = append(cands, candidate{
+		endpoint: "https://uia.njfu.edu.cn/authserver/getDynamicCode.do",
+		data:     dyn,
+		mode:     "dynamic",
+		referer:  p.PageURL,
+	})
 
 	var lastErrMsg string
 	seen := map[string]bool{}
@@ -690,16 +710,18 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 		}
 		seen[cand.endpoint] = true
 
-		log.Printf("[CAS 2FA] 请求发送验证码: url=%s mode=%s phonePresent=%v\n", cand.endpoint, cand.mode, phone != "")
+		log.Printf("[CAS 2FA] 请求发送验证码: url=%s mode=%s type=%s\n", cand.endpoint, cand.mode, doubleType)
 		req, reqErr := http.NewRequest("POST", cand.endpoint, strings.NewReader(cand.data.Encode()))
 		if reqErr != nil {
 			continue
 		}
 		req.Header.Set("User-Agent", userAgent)
 		req.Header.Set("X-Requested-With", "XMLHttpRequest")
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 		req.Header.Set("Origin", "https://uia.njfu.edu.cn")
-		req.Header.Set("Referer", p.PageURL)
+		if cand.referer != "" {
+			req.Header.Set("Referer", cand.referer)
+		}
 		req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
 
 		resp, doErr := p.Client.client.Do(req)
@@ -717,17 +739,19 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 			continue
 		}
 
-		// Handle modern /smsLogin/sendSms JSON: {success, errormsg, msg, mobile}
+		// Handle modern /smsLogin/sendSms_double JSON: {success, errormsg, message, mobile}
 		var rawMap map[string]any
 		if err := json.Unmarshal(body, &rawMap); err == nil {
 			if succ, hasSucc := rawMap["success"].(bool); hasSucc {
 				m, _ := rawMap["mobile"].(string)
 				if m == "" {
-					m = phone
+					m = displayPhone
 				}
 				if succ {
-					hint := "短信验证码已发送"
+					hint := "短信验证码已发送，请在 2 分钟内输入"
 					if msgStr, _ := rawMap["msg"].(string); msgStr != "" {
+						hint = msgStr
+					} else if msgStr, _ := rawMap["message"].(string); msgStr != "" {
 						hint = msgStr
 					}
 					if m != "" {
@@ -740,6 +764,9 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 				}
 				errText, _ := rawMap["errormsg"].(string)
 				if errText == "" {
+					errText, _ = rawMap["message"].(string)
+				}
+				if errText == "" {
 					errText, _ = rawMap["msg"].(string)
 				}
 				if errText == "" {
@@ -751,6 +778,9 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 			if resStr, _ := rawMap["res"].(string); resStr != "" {
 				retMsg, _ := rawMap["returnMessage"].(string)
 				m, _ := rawMap["mobile"].(string)
+				if m == "" {
+					m = displayPhone
+				}
 				if resStr == "success" || resStr == "wechat_success" || resStr == "cpdaily_success" {
 					hint := retMsg
 					if hint == "" {
@@ -782,7 +812,7 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 				p.DynamicSent = true
 				p.DynamicHint = msgStr
 				p.Message = msgStr
-				return true, msgStr, phone, nil
+				return true, msgStr, displayPhone, nil
 			}
 		}
 		lastErrMsg = bodyTrim
@@ -790,7 +820,7 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 	if lastErrMsg == "" {
 		lastErrMsg = "未找到可用的验证码发送接口"
 	}
-	return false, lastErrMsg, phone, nil
+	return false, lastErrMsg, displayPhone, nil
 }
 
 func truncateRunes(s string, max int) string {
@@ -811,6 +841,7 @@ func buildDynamicPending(client *WosLoginClient, pageURL string, doc *goquery.Do
 	execVal := "e1s2"
 	eventID := "submit"
 	phoneVal := ""
+	doubleType := "1"
 	fields := url.Values{}
 	if form != nil {
 		action = resolveAction(pageURL, selValue(form, "action"))
@@ -822,10 +853,33 @@ func buildDynamicPending(client *WosLoginClient, pageURL string, doc *goquery.Do
 			eventID = v
 		}
 		phoneVal = strings.TrimSpace(fields.Get("phone"))
+		if v := strings.TrimSpace(fields.Get("type")); v != "" {
+			doubleType = v
+		}
+	}
+	if doc != nil {
+		if phoneVal == "" {
+			if sel := doc.Find("input[name='phone'], input#phone").First(); sel.Length() > 0 {
+				phoneVal = strings.TrimSpace(selValue(sel, "value"))
+			}
+		}
+		if sel := doc.Find("input[name='type'], input#type").First(); sel.Length() > 0 {
+			if v := strings.TrimSpace(selValue(sel, "value")); v != "" {
+				doubleType = v
+			}
+		}
+		if sel := doc.Find("input[name='execution']").First(); sel.Length() > 0 {
+			if v := strings.TrimSpace(selValue(sel, "value")); v != "" && execVal == "e1s2" {
+				execVal = v
+			}
+		}
 	}
 	sendURL := extractDoubleAuthSendURL(pageURL, doc)
+	if sendURL == "" && (eventID == "doubleSubmit" || codeField == "smsCode" || codeField == "smscode") {
+		sendURL = "https://uia.njfu.edu.cn/authserver/smsLogin/sendSms_double"
+	}
 	if sendURL != "" {
-		log.Printf("[CAS 2FA] 从页面脚本提取到短信发送端点: %s\n", sendURL)
+		log.Printf("[CAS 2FA] 短信发送端点: %s (type=%s)\n", sendURL, doubleType)
 	}
 	hint := extractDynamicHint(doc, form)
 	msg := "统一认证触发双因素二次验证，请先点击「发送动态码」并输入收到的短信验证码"
@@ -850,6 +904,7 @@ func buildDynamicPending(client *WosLoginClient, pageURL string, doc *goquery.Do
 		CodeField:   codeField,
 		EventID:     eventID,
 		Phone:       phoneVal,
+		DoubleType:  doubleType,
 		SendURL:     sendURL,
 		Fields:      fields,
 		DynamicHint: hint,
@@ -993,7 +1048,17 @@ func submitDynamicCodeResponse(p *PendingAuthSession, dynamicCode string) (*http
 		eventID = "submit"
 	}
 	data.Set("_eventId", eventID)
-	if eventID != "doubleSubmit" {
+	if eventID == "doubleSubmit" {
+		// Align strictly with NJFU CAS direct doubleSubmit form contract.
+		data.Set("phone", p.Phone)
+		data.Set("loginType", "2")
+		doubleType := strings.TrimSpace(p.DoubleType)
+		if doubleType == "" {
+			doubleType = "1"
+		}
+		data.Set("type", doubleType)
+		data.Set("submit", "登 录")
+	} else {
 		data.Set("rememberMe", "true")
 		data.Set("rmShown", "1")
 	}

@@ -9,7 +9,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +19,6 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcp-go/server"
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
@@ -30,81 +28,6 @@ import (
 
 //go:embed all:frontend/dist
 var desktopAssets embed.FS
-
-// SSEManager owns the local MCP SSE server lifecycle so the desktop UI can
-// display real status and toggle it cleanly.
-type SSEManager struct {
-	mu      sync.Mutex
-	running bool
-	addr    string
-	srv     *server.SSEServer
-	errMsg  string
-}
-
-var sseManager = &SSEManager{}
-
-func (m *SSEManager) Start() error {
-	m.mu.Lock()
-	if m.running {
-		m.mu.Unlock()
-		return nil
-	}
-	cfg := LoadConfig()
-	port := getInt(cfg, "port", 5000)
-	if port <= 0 || port > 65535 {
-		port = 5000
-	}
-	listenPublic, _ := cfg["listen_public"].(bool)
-	host := "127.0.0.1"
-	if listenPublic {
-		host = "0.0.0.0"
-	}
-	addr := fmt.Sprintf("%s:%d", host, port)
-	sseSrv := server.NewSSEServer(setupServer())
-	m.srv = sseSrv
-	m.addr = addr
-	m.running = true
-	m.errMsg = ""
-	m.mu.Unlock()
-
-	go func() {
-		log.Printf("[SSE] Starting SSE server on http://%s/sse\n", addr)
-		err := sseSrv.Start(addr)
-		m.mu.Lock()
-		if m.srv == sseSrv {
-			m.running = false
-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
-				m.errMsg = err.Error()
-				log.Printf("[SSE] Server stopped with error: %v\n", err)
-			} else {
-				log.Println("[SSE] Server stopped.")
-			}
-		}
-		m.mu.Unlock()
-		emitDesktopEvent("app:status", nil)
-	}()
-	return nil
-}
-
-func (m *SSEManager) Stop() error {
-	m.mu.Lock()
-	srv := m.srv
-	m.srv = nil
-	m.running = false
-	m.mu.Unlock()
-	if srv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		return srv.Shutdown(ctx)
-	}
-	return nil
-}
-
-func (m *SSEManager) Status() (bool, string, string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.running, m.addr, m.errMsg
-}
 
 var (
 	desktopCtxMu sync.RWMutex
@@ -139,16 +62,16 @@ func (a *DesktopApp) startup(ctx context.Context) {
 		emitDesktopEvent("app:log", entry)
 	})
 
-	if err := sseManager.Start(); err != nil {
-		log.Printf("[Desktop] Failed to start SSE server: %v\n", err)
+	if err := mcpHTTPManager.Start(); err != nil {
+		log.Printf("[Desktop] Failed to start multi-protocol server: %v\n", err)
 	}
 	go backgroundMaintainer()
-	log.Println("[Desktop] WOS & CNKI Academic Native Client started.")
+	log.Printf("[Desktop] %s v%s started.\n", appName, appVersion)
 }
 
 func (a *DesktopApp) shutdown(ctx context.Context) {
 	setLogEmitter(nil)
-	_ = sseManager.Stop()
+	_ = mcpHTTPManager.Stop()
 	desktopCtxMu.Lock()
 	desktopCtx = nil
 	desktopCtxMu.Unlock()
@@ -304,7 +227,7 @@ func currentAuthStatus(verifyLive bool) AuthStatusResult {
 }
 
 func (a *DesktopApp) GetSnapshot() SnapshotResult {
-	running, addr, errMsg := sseManager.Status()
+	running, addr, errMsg := mcpHTTPManager.Status()
 	files, _ := ListSandboxFiles("")
 	var count int
 	var totalBytes int64
@@ -314,10 +237,7 @@ func (a *DesktopApp) GetSnapshot() SnapshotResult {
 			totalBytes += f.Size
 		}
 	}
-	displayURL := "http://" + addr + "/sse"
-	if strings.HasPrefix(addr, "0.0.0.0:") {
-		displayURL = "http://127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:") + "/sse"
-	}
+	displayURL := "http://" + displayAddrFromListen(addr) + "/mcp"
 	portInUse := strings.Contains(strings.ToLower(errMsg), "only one usage") ||
 		strings.Contains(strings.ToLower(errMsg), "address already in use")
 	return SnapshotResult{
@@ -330,7 +250,7 @@ func (a *DesktopApp) GetSnapshot() SnapshotResult {
 		PaperCount:    count,
 		PaperSizeText: FormatFileSize(totalBytes),
 		PaperBytes:    totalBytes,
-		Version:       "1.2.0-desktop",
+		Version:       appVersion,
 	}
 }
 
@@ -402,22 +322,22 @@ func (a *DesktopApp) SaveSettings(req SettingsPayload) ActionResult {
 	}
 	log.Println("[Settings] 配置已更新并保存到 config.json")
 	emitDesktopEvent("app:status", nil)
-	return ActionResult{OK: true, Message: "设置已保存（如修改了端口或监听地址，请重启 SSE 服务生效）"}
+	return ActionResult{OK: true, Message: "设置已保存（如修改了端口或监听地址，请重启服务生效）"}
 }
 
 func (a *DesktopApp) ToggleSSEServer(enable bool) ActionResult {
 	if enable {
-		if err := sseManager.Start(); err != nil {
-			return ActionResult{OK: false, Message: "启动 SSE 服务失败: " + err.Error()}
+		if err := mcpHTTPManager.Start(); err != nil {
+			return ActionResult{OK: false, Message: "启动服务失败: " + err.Error()}
 		}
 		emitDesktopEvent("app:status", nil)
-		return ActionResult{OK: true, Message: "MCP SSE 服务已启动"}
+		return ActionResult{OK: true, Message: "多协议服务已启动（Streamable HTTP / SSE / JSON-RPC / REST）"}
 	}
-	if err := sseManager.Stop(); err != nil {
-		return ActionResult{OK: false, Message: "停止 SSE 服务失败: " + err.Error()}
+	if err := mcpHTTPManager.Stop(); err != nil {
+		return ActionResult{OK: false, Message: "停止服务失败: " + err.Error()}
 	}
 	emitDesktopEvent("app:status", nil)
-	return ActionResult{OK: true, Message: "MCP SSE 服务已停止"}
+	return ActionResult{OK: true, Message: "多协议服务已停止"}
 }
 
 func (a *DesktopApp) GetAuthStatus(verifyLive bool) AuthStatusResult {
@@ -569,17 +489,17 @@ func (a *DesktopApp) PickFreePortAndRestartSSE() ActionResult {
 	if chosen == 0 {
 		return ActionResult{OK: false, Message: "未找到可用空闲端口，请在服务设置中手动指定"}
 	}
-	_ = sseManager.Stop()
+	_ = mcpHTTPManager.Stop()
 	cfg["port"] = chosen
 	if err := SaveConfig(cfg); err != nil {
 		return ActionResult{OK: false, Message: "保存新端口失败: " + err.Error()}
 	}
-	if err := sseManager.Start(); err != nil {
-		return ActionResult{OK: false, Message: "重启 SSE 失败: " + err.Error()}
+	if err := mcpHTTPManager.Start(); err != nil {
+		return ActionResult{OK: false, Message: "重启服务失败: " + err.Error()}
 	}
 	time.Sleep(150 * time.Millisecond)
 	emitDesktopEvent("app:status", nil)
-	return ActionResult{OK: true, Message: fmt.Sprintf("已自动切换至空闲端口 %d 并启动 MCP SSE 服务", chosen)}
+	return ActionResult{OK: true, Message: fmt.Sprintf("已自动切换至空闲端口 %d 并启动多协议服务", chosen)}
 }
 
 func (a *DesktopApp) SubmitCaptcha(code string) ActionResult {
@@ -612,10 +532,13 @@ func (a *DesktopApp) completePendingStep(
 	if err != nil {
 		var chErr *AuthChallengeError
 		if errors.As(err, &chErr) && chErr.Pending != nil {
-			// Preserve service & ContinueAll across chained steps (e.g. Captcha -> SMS 2FA).
+			// Preserve service, ContinueAll, and masked phone across chained steps.
 			chErr.Pending.Service = p.Service
 			chErr.Pending.ContinueAll = p.ContinueAll
 			chErr.Pending.CnkiClient = p.CnkiClient
+			if chErr.Pending.Phone == "" && p.Phone != "" {
+				chErr.Pending.Phone = p.Phone
+			}
 			setPendingAuth(chErr.Pending)
 			pub := chErr.Pending.ToPublic()
 			emitDesktopEvent("auth:challenge", pub)
@@ -1024,43 +947,19 @@ func (a *DesktopApp) ClearLogs() {
 }
 
 func (a *DesktopApp) GetMCPConfigs() map[string]string {
-	_, addr, _ := sseManager.Status()
-	if strings.HasPrefix(addr, "0.0.0.0:") {
-		addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
-	}
-	sseURL := "http://" + addr + "/sse"
-	exePath, _ := os.Executable()
-	exeEscaped := strings.ReplaceAll(exePath, `\`, `\\`)
+	_, addr, _ := mcpHTTPManager.Status()
+	return buildAPIDocsPayload(addr).Configs
+}
 
-	stdioCfg := fmt.Sprintf(`{
-  "mcpServers": {
-    "academic-search": {
-      "command": "%s",
-      "args": ["--stdio"]
-    }
-  }
-}`, exeEscaped)
-
-	sseCfg := fmt.Sprintf(`{
-  "mcpServers": {
-    "academic-search": {
-      "url": "%s"
-    }
-  }
-}`, sseURL)
-
-	_ = url.QueryEscape // keep url import used if needed
-	return map[string]string{
-		"sse_url": sseURL,
-		"stdio":   stdioCfg,
-		"sse":     sseCfg,
-	}
+func (a *DesktopApp) GetAPIDocs() APIDocsPayload {
+	_, addr, _ := mcpHTTPManager.Status()
+	return buildAPIDocsPayload(addr)
 }
 
 func runDesktopGUI() {
 	app := NewDesktopApp()
 	err := wails.Run(&options.App{
-		Title:            "WOS & CNKI 学术文献客户端",
+		Title:            appName,
 		Width:            1280,
 		Height:           820,
 		MinWidth:         960,

@@ -182,19 +182,19 @@ go build -o wos_mcp_go.exe .
 
 ---
 
-## 🖥️ 原生桌面客户端（v1.2.0）
+## 🖥️ 原生桌面客户端（`njfu wos` v1.3.0）
 
-自 `v1.2.0` 起，本项目提供基于 **Go + Wails v2 (WebView2)** 的单文件 Windows 原生桌面客户端 `WOS_MCP_Client.exe`，无需打开浏览器访问本地网页，关窗即退出进程，同时保留 `--stdio` / `--headless` 无头模式以兼容 Claude Desktop、Cursor、Antigravity 等 MCP 客户端。
+自 `v1.2.0` 起，本项目提供基于 **Go + Wails v2 (WebView2)** 的单文件 Windows 原生桌面客户端，并在 `v1.3.0` 更名为 **`njfu wos`**（`njfu wos.exe`）。关窗即停止本地服务并退出进程（不会常驻后台），同时保留 `--stdio` / `--no-http` / `--headless` / `--port` 命令行模式以兼容各类 MCP 客户端。
 
-- **适配新版统一认证交互流程**：
-  - 账号密码 RSA 加密与旧版 AES-CBC 自动回退
-  - `doubleSubmit` / `smsCode`（及 `dynamicCode` / `otpCode`）双因素短信二次验证弹窗，自动保留 `_eventId=doubleSubmit` 与脱敏手机号提示
-  - 图形验证码（`needCaptcha.html` / `captcha.html`）弹窗内手动输入与刷新
-  - `deviceTrust` 新设备信任弹窗（「设为可信任设备」/「仅登录一次」并持久化 `uia_cookies`）
-  - 禁止在 `uia.njfu.edu.cn` 自动循环提交裸 `execution` 表单，遇到未知后续步骤立即停止并输出脱敏诊断日志
-  - 一键登录 WoS + CNKI 自动共享 `CASTGC`，避免重复二次验证
-- **功能页**：概览仪表盘（真实本地 `activity.json` 统计图表）、统一认证管理、文献库（`download/` 沙盒浏览器与纯 Go 分页预览）、CNKI/WoS 检索下载、实时运行日志、服务设置（含 SSE 端口冲突一键切换空闲端口）。
-- **下载安装包**：前往本仓库 [Releases](https://github.com/keggin-CHN/WOS_MCP/releases) 下载 `WOS_MCP_Client.exe` 或 `WOS_MCP_Client-Windows.zip`。
+- **多协议同端口支持（默认 `127.0.0.1:5000`）**：
+  - **MCP Streamable HTTP（推荐）**：`POST / GET / DELETE /mcp`（MCP `2025-03-26`）
+  - **MCP Legacy SSE**：`GET /sse` + `POST /message`
+  - **JSON-RPC 2.0 HTTP**：`POST /jsonrpc`（无状态直调）
+  - **REST 接口**：`GET /health`、`GET /api/info`、`GET /api/docs`、`GET /api/papers`、`POST /api/search`、`POST /api/tools/{tool_name}`
+  - **MCP Stdio**：`--stdio --no-http`（不占用端口，最轻量）
+- **修复新版双因素短信发送**：`doubleSubmit` / `smsCode` 场景使用 `/authserver/smsLogin/sendSms_double`（以 `request_username=<学号>` 与 `type` 参数发起请求），并兼容旧版 `getDynamicCode.do` 回退；提交时对齐 `loginType=2` 与脱敏手机号提示。
+- **功能页**：概览仪表盘、统一认证管理、文献库、检索下载、实时运行日志、**接口文档**（支持一键复制全部文档与协议/工具信息）、服务设置（含端口冲突一键切换空闲端口）。
+- **下载安装包**：前往本仓库 [Releases](https://github.com/keggin-CHN/WOS_MCP/releases) 下载 `njfu-wos.exe` 或 `njfu-wos-Windows.zip`（含 `config.example.json` 模板，不包含任何个人配置或会话数据）。
 
 ### 从源码构建桌面客户端
 
@@ -206,7 +206,7 @@ cd ..
 mkdir -p build/windows
 cp ../icon.ico build/windows/icon.ico
 go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.8
-wails build -clean -platform windows/amd64 -s
+wails build -clean -platform windows/amd64 -s -skipbindings -trimpath -ldflags "-s -w"
 ```
 
 > 界面深色仪表盘布局参考自 `dashboard-charts-template`（MIT License, Copyright © 2026 AnxForever）。

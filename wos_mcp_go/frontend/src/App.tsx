@@ -14,6 +14,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileCode2,
   FileText,
   FolderOpen,
   Globe,
@@ -28,7 +29,6 @@ import {
   Server,
   Settings,
   ShieldCheck,
-  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -36,10 +36,12 @@ import {
   Zap,
 } from "lucide-react";
 import { getApp, hasNativeBridge, onEvent } from "./api";
+import { ApiDocsPanel } from "./components/ApiDocsPanel";
 import { AreaChart } from "./components/AreaChart";
 import { AuthChallengeModal } from "./components/AuthChallengeModal";
 import type {
   ActivityEntry,
+  APIDocsPayload,
   AuthChallenge,
   DashboardData,
   DateRange,
@@ -66,7 +68,8 @@ const NAV_ITEMS: { id: NavTab; label: string; subtitle: string; icon: React.Elem
   { id: "papers", label: "文献库", subtitle: "download 沙盒已下载 PDF 管理与分页预览", icon: FolderOpen },
   { id: "search", label: "检索下载", subtitle: "直连知网 / Web of Science 检索与下载", icon: Search },
   { id: "logs", label: "运行日志", subtitle: "实时协议与会话诊断流", icon: Terminal },
-  { id: "settings", label: "服务设置", subtitle: "SSE 端口、沙盒策略与客户端配置", icon: Settings },
+  { id: "docs", label: "接口文档", subtitle: "多协议接入、REST/JSON-RPC/MCP 工具与参数说明", icon: FileCode2 },
+  { id: "settings", label: "服务设置", subtitle: "监听端口、沙盒策略与客户端配置", icon: Settings },
 ];
 
 function statusBadge(status: ActivityEntry["status"]) {
@@ -128,6 +131,7 @@ export default function App() {
   const logEndRef = useRef<HTMLDivElement>(null);
 
   const [mcpConfigs, setMcpConfigs] = useState<Record<string, string>>({});
+  const [apiDocs, setApiDocs] = useState<APIDocsPayload | null>(null);
   const [localRootsText, setLocalRootsText] = useState("");
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null);
 
@@ -141,14 +145,16 @@ export default function App() {
   const refreshCore = useCallback(async () => {
     if (!hasNativeBridge()) return;
     try {
-      const [snap, dash, cfg] = await Promise.all([
+      const [snap, dash, cfg, docs] = await Promise.all([
         getApp().GetSnapshot(),
         getApp().GetDashboard(dateRange),
         getApp().GetMCPConfigs(),
+        getApp().GetAPIDocs(),
       ]);
       setSnapshot(snap);
       setDashboard(dash);
       setMcpConfigs(cfg);
+      setApiDocs(docs);
       if (snap.auth.challenge) {
         setChallenge(snap.auth.challenge);
       }
@@ -232,10 +238,12 @@ export default function App() {
       logEndRef.current?.scrollIntoView({ behavior: "smooth" });
     } else if (activeTab === "papers") {
       loadPapers();
+    } else if (activeTab === "docs") {
+      refreshCore();
     } else if (activeTab === "settings") {
       loadSettings();
     }
-  }, [activeTab, logs.length, loadPapers, loadSettings]);
+  }, [activeTab, logs.length, loadPapers, loadSettings, refreshCore]);
 
   const barData = dashboard?.bar_data || [];
   const lineData = dashboard?.line_data || [];
@@ -459,10 +467,32 @@ export default function App() {
   }
 
   async function copyText(text: string, label: string) {
+    if (!text) {
+      showToast("暂无可复制内容", false);
+      return;
+    }
     try {
       await navigator.clipboard.writeText(text);
       showToast(`已复制${label}`, true);
+      return;
     } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) {
+          showToast(`已复制${label}`, true);
+          return;
+        }
+      } catch {
+        // ignore fallback error
+      }
       showToast("复制失败，请手动选择复制", false);
     }
   }
@@ -482,9 +512,9 @@ export default function App() {
     targetTab: NavTab;
   }[] = [
     {
-      label: "MCP SSE 服务",
+      label: "多协议服务",
       value: snapshot?.sse_running ? "运行中" : snapshot?.sse_port_in_use ? "端口冲突" : "已停止",
-      sub: snapshot?.sse_addr ? `监听 ${snapshot.sse_addr}` : "未启动",
+      sub: snapshot?.sse_addr ? `MCP · SSE · JSON-RPC · REST` : "未启动",
       positive: Boolean(snapshot?.sse_running),
       icon: Server,
       iconCls: snapshot?.sse_running
@@ -530,15 +560,15 @@ export default function App() {
         }`}
       >
         <div className="flex items-center gap-3 px-5 py-5 border-b border-white/[0.06] shrink-0">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-500 via-blue-600 to-indigo-600 shadow-lg shadow-blue-600/30 flex items-center justify-center shrink-0">
-            <Sparkles className="w-4 h-4 text-white" />
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 via-teal-600 to-cyan-700 shadow-lg shadow-emerald-600/25 flex items-center justify-center shrink-0">
+            <svg viewBox="0 0 32 32" className="w-5 h-5" fill="none" aria-hidden="true">
+              <path d="M5.5 10L10.5 22.5L16 12.5L21.5 22.5L26.5 10" stroke="white" strokeWidth="2.9" strokeLinecap="round" strokeLinejoin="round" />
+              <circle cx="16" cy="7" r="2" fill="#99F6E4" />
+            </svg>
           </div>
           <div className="overflow-hidden">
-            <span className="font-semibold text-gray-100 tracking-tight whitespace-nowrap block text-sm leading-tight">
-              WOS · CNKI
-            </span>
-            <span className="text-[10px] text-gray-400 whitespace-nowrap block mt-0.5">
-              原生学术文献客户端
+            <span className="font-semibold text-gray-100 tracking-tight whitespace-nowrap block text-[15px] leading-tight">
+              njfu wos
             </span>
           </div>
         </div>
@@ -661,7 +691,7 @@ export default function App() {
                     ? "bg-rose-500/15 text-rose-300 border-rose-400/30 hover:bg-rose-500/25"
                     : "bg-white/[0.05] text-gray-300 border-white/[0.1] hover:bg-white/[0.08]"
                 }`}
-                title={snapshot?.sse_error || "启动或停止本地 SSE MCP 服务"}
+                title={snapshot?.sse_error || "启动或停止本地多协议服务"}
               >
                 <span
                   className={`w-1.5 h-1.5 rounded-full ${
@@ -674,12 +704,12 @@ export default function App() {
                 />
                 {snapshot?.sse_running ? (
                   <>
-                    SSE :{portLabel}
+                    服务 :{portLabel}
                     <Square className="w-2.5 h-2.5 fill-current opacity-80" />
                   </>
                 ) : (
                   <>
-                    {snapshot?.sse_port_in_use ? `端口 :${portLabel} 冲突` : "启动 SSE"}
+                    {snapshot?.sse_port_in_use ? `端口 :${portLabel} 冲突` : "启动服务"}
                     <Play className="w-2.5 h-2.5 fill-current opacity-80" />
                   </>
                 )}
@@ -719,11 +749,11 @@ export default function App() {
                 <p className="text-xs font-semibold text-rose-200">
                   {snapshot.sse_port_in_use
                     ? `端口 ${portLabel} 已被旧后台进程或其他程序占用`
-                    : "本地 MCP SSE 服务未能启动"}
+                    : "本地多协议服务未能启动"}
                 </p>
                 <p className="text-[11px] text-rose-200/70 truncate max-w-[600px]" title={snapshot.sse_error}>
                   {snapshot.sse_port_in_use
-                    ? "可一键切换到空闲端口启动，或在任务管理器结束旧的 wos_mcp.exe 后重试"
+                    ? "可一键切换到空闲端口启动，或在任务管理器结束占用端口的旧进程后重试"
                     : snapshot.sse_error}
                 </p>
               </div>
@@ -1512,7 +1542,12 @@ export default function App() {
             </div>
           )}
 
-          {/* ================= TAB 6: SETTINGS ================= */}
+          {/* ================= TAB 6: API DOCS ================= */}
+          {activeTab === "docs" && (
+            <ApiDocsPanel docs={apiDocs} onCopy={copyText} onRefresh={refreshCore} />
+          )}
+
+          {/* ================= TAB 7: SETTINGS ================= */}
           {activeTab === "settings" && settings && (
             <div className="grid lg:grid-cols-5 gap-6">
               <form
@@ -1528,13 +1563,13 @@ export default function App() {
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-medium bg-blue-500/15 border border-blue-400/30 text-blue-300 hover:bg-blue-500/25 disabled:opacity-50"
                   >
                     <Zap className="w-3 h-3" />
-                    自动选空闲端口并重启 SSE
+                    自动选空闲端口并重启服务
                   </button>
                 </div>
 
                 <div className="grid sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs text-gray-400 mb-1.5">SSE 监听端口</label>
+                    <label className="block text-xs text-gray-400 mb-1.5">服务监听端口</label>
                     <input
                       type="number"
                       min={1}
@@ -1608,11 +1643,34 @@ export default function App() {
               </form>
 
               <div className="lg:col-span-2 glass-card rounded-2xl p-6 space-y-4">
-                <h2 className="text-sm font-semibold text-gray-100">MCP 客户端接入配置</h2>
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-semibold text-gray-100">多协议接入配置</h2>
+                  <button
+                    onClick={() => setActiveTab("docs")}
+                    className="text-[11px] text-emerald-400 hover:text-emerald-300"
+                  >
+                    查看完整接口文档 →
+                  </button>
+                </div>
                 <div className="space-y-3.5">
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs text-gray-400">SSE 端点</span>
+                      <span className="text-xs text-gray-400">Streamable HTTP（推荐）</span>
+                      <button
+                        onClick={() => copyText(mcpConfigs.streamable_http_url || "", "Streamable HTTP URL")}
+                        className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300"
+                      >
+                        <Copy className="w-3 h-3" /> 复制
+                      </button>
+                    </div>
+                    <pre className="p-3 bg-gray-950/80 border border-white/[0.07] rounded-xl text-[11px] font-mono text-emerald-300 overflow-x-auto">
+                      {mcpConfigs.streamable_http_url || "http://127.0.0.1:5000/mcp"}
+                    </pre>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-xs text-gray-400">JSON-RPC 2.0 / SSE</span>
                       <button
                         onClick={() => copyText(mcpConfigs.sse_url || "", "SSE URL")}
                         className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300"
@@ -1620,29 +1678,29 @@ export default function App() {
                         <Copy className="w-3 h-3" /> 复制
                       </button>
                     </div>
-                    <pre className="p-3 bg-gray-950/80 border border-white/[0.07] rounded-xl text-[11px] font-mono text-emerald-300 overflow-x-auto">
-                      {mcpConfigs.sse_url || "http://127.0.0.1:5000/sse"}
+                    <pre className="p-3 bg-gray-950/80 border border-white/[0.07] rounded-xl text-[11px] font-mono text-gray-300 overflow-x-auto">
+                      {`${mcpConfigs.jsonrpc_url || "http://127.0.0.1:5000/jsonrpc"}\n${mcpConfigs.sse_url || "http://127.0.0.1:5000/sse"}`}
                     </pre>
                   </div>
 
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs text-gray-400">Cursor / Antigravity (SSE)</span>
+                      <span className="text-xs text-gray-400">Antigravity / Cursor / Claude Code (HTTP)</span>
                       <button
-                        onClick={() => copyText(mcpConfigs.sse || "", "SSE JSON")}
+                        onClick={() => copyText(mcpConfigs.streamable_http || "", "HTTP MCP JSON")}
                         className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300"
                       >
                         <Copy className="w-3 h-3" /> 复制
                       </button>
                     </div>
                     <pre className="p-3 bg-gray-950/80 border border-white/[0.07] rounded-xl text-[11px] font-mono text-gray-300 overflow-x-auto">
-                      {mcpConfigs.sse || "{}"}
+                      {mcpConfigs.streamable_http || "{}"}
                     </pre>
                   </div>
 
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs text-gray-400">Claude Desktop (stdio 无头模式)</span>
+                      <span className="text-xs text-gray-400">Claude Desktop (stdio 无端口模式)</span>
                       <button
                         onClick={() => copyText(mcpConfigs.stdio || "", "stdio JSON")}
                         className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300"
@@ -1655,10 +1713,6 @@ export default function App() {
                     </pre>
                   </div>
                 </div>
-                <p className="text-[11px] text-gray-500 pt-2 border-t border-white/[0.06] leading-relaxed">
-                  界面设计参考自 dashboard-charts-template (MIT, Copyright © 2026 AnxForever)。
-                  当前版本 {snapshot?.version || "1.2.0-desktop"} · 原生 Windows WebView2 窗口运行。
-                </p>
               </div>
             </div>
           )}

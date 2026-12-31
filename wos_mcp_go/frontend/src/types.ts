@@ -1,6 +1,6 @@
 export type DateRange = "7d" | "30d" | "90d" | "1y";
 export type SortDir = "asc" | "desc";
-export type NavTab = "dashboard" | "auth" | "papers" | "search" | "logs" | "settings";
+export type NavTab = "dashboard" | "auth" | "papers" | "search" | "logs" | "docs" | "settings";
 
 export interface AuthChallenge {
   id: string;
@@ -135,6 +135,53 @@ export interface PaperPage {
   text: string;
   char_start?: number;
   char_end?: number;
+}
+
+export interface ProtocolEndpoint {
+  id: string;
+  name: string;
+  protocol: string;
+  method: string;
+  url: string;
+  description: string;
+  recommended?: boolean;
+}
+
+export interface ToolParamDoc {
+  name: string;
+  type: string;
+  required: boolean;
+  description: string;
+  default?: string;
+}
+
+export interface ToolDoc {
+  name: string;
+  description: string;
+  params: ToolParamDoc[];
+}
+
+export interface ResourceDoc {
+  uri: string;
+  name: string;
+  mime_type: string;
+  description?: string;
+}
+
+export interface APIDocsPayload {
+  app_name: string;
+  server_name: string;
+  version: string;
+  base_url: string;
+  listen_addr: string;
+  executable: string;
+  protocols: ProtocolEndpoint[];
+  tools: ToolDoc[];
+  resources: ResourceDoc[];
+  configs: Record<string, string>;
+  examples: Record<string, string>;
+  cli_flags: string[];
+  full_markdown: string;
 }
 
 export interface PaperReadResult {

@@ -302,10 +302,15 @@ export function AuthChallengeModal({ challenge, onClose, onUpdated }: Props) {
                     ? "学校统一认证触发了双因素短信验证（doubleSubmit）。验证通过后将自动继续登录 WoS 与 CNKI。"
                     : "学校统一认证触发了短信 / 企业微信 / 今日校园动态验证码。验证一次后，客户端将复用 CASTGC 自动完成 WoS 与 CNKI 登录。"}
                 </p>
-                {(challenge.need_phone_input || challenge.phone) && (
+                {challenge.phone ? (
+                  <div className="flex items-center justify-between px-3.5 py-2 bg-gray-950/80 border border-white/[0.08] rounded-lg text-xs">
+                    <span className="text-gray-400">绑定手机号</span>
+                    <span className="font-mono text-gray-100">{challenge.phone}</span>
+                  </div>
+                ) : challenge.need_phone_input ? (
                   <div className="space-y-1">
                     <label className="block text-[11px] text-gray-400">
-                      接收短信手机号{challenge.phone ? "（由学校返回）" : "（请填写绑定手机号）"}
+                      接收短信手机号（请填写绑定手机号）
                     </label>
                     <input
                       type="text"
@@ -315,7 +320,7 @@ export function AuthChallengeModal({ challenge, onClose, onUpdated }: Props) {
                       className="w-full px-3.5 py-2 bg-gray-950/90 border border-white/[0.1] rounded-lg text-xs font-mono text-gray-100 placeholder-gray-600 focus:outline-none focus:border-blue-500"
                     />
                   </div>
-                )}
+                ) : null}
                 <div className="flex items-center gap-2.5">
                   <button
                     type="button"

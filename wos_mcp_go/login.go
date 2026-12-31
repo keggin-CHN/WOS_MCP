@@ -588,9 +588,10 @@ func casLoginErrorMessage(doc *goquery.Document) string {
 	}
 	for _, sel := range []string{
 		"#msg", "#msg1", "#msg2", "#msg3",
+		"#swiSpan1", "#swiSpan2", "#swiSpan3",
 		"#otpmsg", "#otpmsg1", "#otpmsg2",
 		"#showErrorTip", ".form-error", "span.auth_error",
-		"div.auth_error", "#swiSpan1", ".auth_error",
+		"div.auth_error", ".auth_error",
 	} {
 		if msg := strings.TrimSpace(doc.Find(sel).First().Text()); msg != "" {
 			return msg

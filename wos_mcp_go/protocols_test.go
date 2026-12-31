@@ -1,0 +1,93 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestMultiProtocolEndpoints(t *testing.T) {
+	handler, sseSrv, streamSrv := buildMultiProtocolHandler(sharedMCPServer(), "127.0.0.1:5000", false)
+	defer func() {
+		_ = sseSrv.Shutdown(t.Context())
+		_ = streamSrv.Shutdown(t.Context())
+	}()
+
+	// 1. /health
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/health expected 200, got %d", rec.Code)
+	}
+	var health map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+		t.Fatalf("/health invalid JSON: %v", err)
+	}
+	if health["name"] != "njfu wos" {
+		t.Fatalf("expected app name 'njfu wos', got %v", health["name"])
+	}
+
+	// 2. /api/info
+	req = httptest.NewRequest(http.MethodGet, "/api/info", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/info expected 200, got %d", rec.Code)
+	}
+	var info APIDocsPayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil {
+		t.Fatalf("/api/info invalid JSON: %v", err)
+	}
+	if len(info.Tools) != 13 {
+		t.Fatalf("expected 13 MCP tools, got %d", len(info.Tools))
+	}
+	if len(info.Resources) != 2 {
+		t.Fatalf("expected 2 MCP resources, got %d", len(info.Resources))
+	}
+	if !strings.Contains(info.FullMarkdown, "/mcp") || !strings.Contains(info.FullMarkdown, "/jsonrpc") {
+		t.Fatalf("expected full markdown docs to list /mcp and /jsonrpc")
+	}
+
+	// 3. /api/docs
+	req = httptest.NewRequest(http.MethodGet, "/api/docs", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "# njfu wos 接口文档") {
+		t.Fatalf("/api/docs unexpected response: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 4. /jsonrpc direct POST
+	rpcBody := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+	req = httptest.NewRequest(http.MethodPost, "/jsonrpc", bytes.NewBufferString(rpcBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "search_cnki") {
+		t.Fatalf("/jsonrpc unexpected response: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 5. /api/tools/format_citation REST-to-MCP bridge
+	toolBody := `{"title":"Demo","authors":"A. B.","source":"Nature","year":"2026"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/tools/format_citation", bytes.NewBufferString(toolBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Demo") {
+		t.Fatalf("/api/tools/format_citation unexpected response: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 6. /mcp Streamable HTTP initialize
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`
+	req = httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(initBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "njfu-wos") {
+		t.Fatalf("/mcp initialize unexpected response: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
