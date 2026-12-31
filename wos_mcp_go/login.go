@@ -285,13 +285,16 @@ func extractSID(text string) string {
 }
 
 type WosLoginClient struct {
-	client   *http.Client
-	username string
-	password string
+	client      *http.Client
+	username    string
+	password    string
+	service     string
+	capturedSID string
 }
 
 func NewWosLoginClient(username, password string) *WosLoginClient {
 	jar, _ := newCookieJar()
+	injectSharedSSOCookies(jar)
 	client := &http.Client{
 		Jar:       jar,
 		Timeout:   30 * time.Second,
@@ -301,6 +304,20 @@ func NewWosLoginClient(username, password string) *WosLoginClient {
 		client:   client,
 		username: username,
 		password: password,
+		service:  "wos",
+	}
+}
+
+func (c *WosLoginClient) installSIDRedirectHook() {
+	c.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 20 {
+			return errors.New("too many redirects")
+		}
+		if s := extractSID(req.URL.String()); s != "" {
+			c.capturedSID = s
+			log.Printf("Captured SID from redirect: %s\n", s)
+		}
+		return nil
 	}
 }
 
@@ -451,12 +468,23 @@ func formButton(form *goquery.Selection) string {
 	return ""
 }
 
-// isSSOAutoForm reports whether the form is part of the Shibboleth/CAS dance and
+// isSSOAutoForm reports whether the form is part of the Shibboleth/SAML dance and
 // therefore safe to submit automatically.
+// Never auto-submit bare execution/lt forms on uia.njfu.edu.cn — those are
+// interactive CAS WebFlow steps (device trust, 2FA, captcha, notices) and
+// auto-posting them creates infinite loops.
 func isSSOAutoForm(form *goquery.Selection, pageURL string) bool {
 	action := resolveAction(pageURL, selValue(form, "action"))
 	u, err := url.Parse(action)
 	if err != nil || !hostAllowedForSSO(u.Hostname()) {
+		return false
+	}
+	if strings.EqualFold(u.Hostname(), "uia.njfu.edu.cn") {
+		for _, marker := range []string{"SAMLRequest", "SAMLResponse"} {
+			if form.Find(fmt.Sprintf("input[name='%s']", marker)).Length() > 0 {
+				return true
+			}
+		}
 		return false
 	}
 	for _, marker := range []string{"csrf_token", "SAMLRequest", "SAMLResponse", "execution", "lt"} {
@@ -515,42 +543,32 @@ func (c *WosLoginClient) casLogin(pageURL, body string, doc *goquery.Document) (
 
 	data := casFields(form)
 
-	salt := ""
-	for _, id := range []string{"pwdDefaultEncryptSalt", "dynamicPwdEncryptSalt"} {
-		if sel := form.Find(fmt.Sprintf("input#%s", id)); sel.Length() > 0 {
-			if v := strings.TrimSpace(selValue(sel, "value")); v != "" {
-				salt = v
-				break
-			}
-		}
-	}
-	if salt == "" {
-		re := regexp.MustCompile(`pwdDefaultEncryptSalt\s*=\s*["']([^"']{8,64})["']`)
-		if m := re.FindStringSubmatch(body); len(m) > 1 {
-			salt = m[1]
-		}
-	}
+	salt := extractCasSalt(form, body)
 
 	encPwd, err := encryptCasPassword(c.password, salt)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("encrypt CAS password: %w", err)
 	}
 
-	// Legacy deployments expect these helper fields; keep them when relevant.
-	if data.Has("lt") {
-		if !data.Has("dllt") {
-			data.Set("dllt", "userNamePasswordLogin")
-		}
-		if !data.Has("rmShown") {
-			data.Set("rmShown", "1")
-		}
-	}
+	// Include both legacy AES and 2025/2026 RSA CAS fields.
+	applyCasCommonFields(data, salt != "")
 
 	data.Set("username", strings.TrimSpace(c.username))
 	data.Set("password", encPwd)
 
 	log.Printf("CAS login: action=%s salt=%v fields=%v\n", action, salt != "", fieldNames(data))
-	return c.postForm(action, pageURL, data)
+	req, err := http.NewRequest("POST", action, strings.NewReader(data.Encode()))
+	if err != nil {
+		return nil, "", nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+	req.Header.Set("Origin", "https://uia.njfu.edu.cn")
+	if pageURL != "" {
+		req.Header.Set("Referer", pageURL)
+	}
+	return c.doReq(req)
 }
 
 func fieldNames(v url.Values) []string {
@@ -562,10 +580,28 @@ func fieldNames(v url.Values) []string {
 }
 
 // casLoginErrorMessage extracts the human-readable error from a CAS login page.
+// Matches updated Jinzhi CAS selectors (#msg1, #msg2, #otpmsg*, #showErrorTip,
+// #dynamicCodeError when visible) as well as legacy selectors.
 func casLoginErrorMessage(doc *goquery.Document) string {
-	for _, sel := range []string{".form-error", "#msg", "span.auth_error", "#swiSpan1", ".auth_error"} {
+	if doc == nil {
+		return ""
+	}
+	for _, sel := range []string{
+		"#msg", "#msg1", "#msg2", "#msg3",
+		"#otpmsg", "#otpmsg1", "#otpmsg2",
+		"#showErrorTip", ".form-error", "span.auth_error",
+		"div.auth_error", "#swiSpan1", ".auth_error",
+	} {
 		if msg := strings.TrimSpace(doc.Find(sel).First().Text()); msg != "" {
 			return msg
+		}
+	}
+	if el := doc.Find("#dynamicCodeError").First(); el.Length() > 0 {
+		style := strings.ToLower(strings.ReplaceAll(selValue(el, "style"), " ", ""))
+		if !strings.Contains(style, "display:none") {
+			if msg := strings.TrimSpace(el.Text()); msg != "" {
+				return msg
+			}
 		}
 	}
 	return ""
@@ -573,24 +609,65 @@ func casLoginErrorMessage(doc *goquery.Document) string {
 
 // completeSSO walks the Shibboleth/CAS conversation until no further SSO form
 // needs submitting, logging into CAS with the stored credentials on the way.
-// This covers the IdP's localStorage interstitial, the terms consent screens,
-// the attribute-release consent screen and the final SAML response.
+// When CAS requires interactive verification (SMS/WeChat dynamic code or image
+// captcha), it returns *AuthChallengeError carrying the live HTTP session.
 func (c *WosLoginClient) completeSSO(resp *http.Response, body string, doc *goquery.Document) (*http.Response, string, *goquery.Document, error) {
+	return c.completeSSOFrom(resp, body, doc, false)
+}
+
+func (c *WosLoginClient) completeSSOFrom(resp *http.Response, body string, doc *goquery.Document, casAttempted bool) (*http.Response, string, *goquery.Document, error) {
 	if resp == nil || doc == nil {
 		return resp, body, doc, errors.New("empty SSO response")
 	}
 
-	casAttempted := false
+	visitedRedirects := map[string]int{}
 	for step := 0; step < 15; step++ {
 		pageURL := resp.Request.URL.String()
 
+		// 0. Check CAS "new device detected / trust this device" prompt first.
+		if isCasDeviceTrustPage(pageURL, body, doc) {
+			pending := buildDeviceTrustPending(c, pageURL, doc)
+			log.Printf("SSO step %d: CAS device trust prompt detected on %s\n", step+1, pageURL)
+			return resp, body, doc, &AuthChallengeError{Pending: pending}
+		}
+
+		// 1. Check dynamic secondary verification (SMS/WeChat/CPDaily/OTP) BEFORE
+		// generic SSO form auto-submit, since casDynamicLoginForm also has execution.
+		if isCasDynamicCodePage(pageURL, doc) {
+			pending := buildDynamicPending(c, pageURL, doc)
+			log.Printf("SSO step %d: CAS dynamic code required on %s (field=%s)\n", step+1, pageURL, pending.CodeField)
+			return resp, body, doc, &AuthChallengeError{Pending: pending}
+		}
+
+		// 2. Check CAS username/password page (including visible/API captcha checks).
 		if isCasLoginPage(pageURL, doc) {
+			form := findCasLoginForm(doc)
+			needsCaptcha := hasVisibleCaptchaInput(form) || c.checkNeedCaptcha(pageURL, c.username)
 			if casAttempted {
 				msg := casLoginErrorMessage(doc)
+				if needsCaptcha {
+					if msg == "" {
+						msg = "需要输入图形验证码以继续统一认证"
+					}
+					pending, capErr := buildCaptchaPending(c, pageURL, body, doc, msg)
+					if capErr != nil {
+						return resp, body, doc, fmt.Errorf("CAS login requires captcha: %s (%v)", msg, capErr)
+					}
+					return resp, body, doc, &AuthChallengeError{Pending: pending}
+				}
 				if msg == "" {
 					msg = "credentials rejected"
 				}
 				return resp, body, doc, fmt.Errorf("CAS login failed: %s", msg)
+			}
+			if needsCaptcha {
+				msg := "统一认证要求输入图形验证码"
+				pending, capErr := buildCaptchaPending(c, pageURL, body, doc, msg)
+				if capErr != nil {
+					return resp, body, doc, fmt.Errorf("CAS login requires captcha: %w", capErr)
+				}
+				log.Printf("SSO step %d: CAS captcha required on %s\n", step+1, pageURL)
+				return resp, body, doc, &AuthChallengeError{Pending: pending}
 			}
 			casAttempted = true
 			var err error
@@ -601,65 +678,53 @@ func (c *WosLoginClient) completeSSO(resp *http.Response, body string, doc *goqu
 			continue
 		}
 
+		// 3. Auto-submittable Shibboleth/SAML/IdP interstitial form.
 		form := findSSOAutoForm(doc, pageURL)
-		if form == nil {
-			return resp, body, doc, nil
+		if form != nil {
+			log.Printf("SSO step %d: auto-submitting form on %s\n", step+1, pageURL)
+			var err error
+			resp, body, doc, err = c.submitAutoForm(form, pageURL)
+			if err != nil {
+				return resp, body, doc, err
+			}
+			continue
 		}
 
-		log.Printf("SSO step %d: auto-submitting form on %s\n", step+1, pageURL)
-		var err error
-		resp, body, doc, err = c.submitAutoForm(form, pageURL)
-		if err != nil {
-			return resp, body, doc, err
+		// 4. Safe JS or meta-refresh redirect (used by updated authcenter callbacks).
+		if target := extractJSRedirect(pageURL, doc); target != "" && visitedRedirects[target] < 2 {
+			visitedRedirects[target]++
+			log.Printf("SSO step %d: following JS/meta redirect to %s\n", step+1, target)
+			req, err := http.NewRequest("GET", target, nil)
+			if err != nil {
+				return resp, body, doc, err
+			}
+			req.Header.Set("Referer", pageURL)
+			req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+			resp, body, doc, err = c.doReq(req)
+			if err != nil {
+				return resp, body, doc, err
+			}
+			continue
 		}
+
+		// 5. Stop immediately with diagnostics if CAS stayed on uia.njfu.edu.cn
+		// with an unrecognized post-password step (never spin 15 times!).
+		if u, err := url.Parse(pageURL); err == nil && strings.EqualFold(u.Hostname(), "uia.njfu.edu.cn") && casAttempted {
+			diag := describeCASPageForLog(pageURL, doc)
+			log.Printf("SSO step %d: unrecognized CAS page (stopped safely): %s\n", step+1, diag)
+			return resp, body, doc, fmt.Errorf("统一认证进入未识别的后续验证步骤，已安全停止（详情见运行日志）: %s", diag)
+		}
+
+		return resp, body, doc, nil
 	}
 	return resp, body, doc, errors.New("SSO did not terminate after 15 steps")
 }
 
-func (c *WosLoginClient) Login() (string, map[string]string, error) {
-	log.Println("=== Starting WoS SSO Login ===")
-
-	var sid string
-	previousRedirect := c.client.CheckRedirect
-	c.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) > 20 {
-			return errors.New("too many redirects")
-		}
-		if s := extractSID(req.URL.String()); s != "" {
-			sid = s
-			log.Printf("Captured SID from redirect: %s\n", sid)
-		}
-		return nil
-	}
-	defer func() { c.client.CheckRedirect = previousRedirect }()
-
-	req, err := http.NewRequest("GET", wayflessURL, nil)
-	if err != nil {
-		return "", nil, err
-	}
-	resp, body, doc, err := c.doReq(req)
-	if err != nil {
-		return "", nil, err
-	}
-	if !strings.Contains(body, "SAMLRequest") {
-		return "", nil, fmt.Errorf("SAMLRequest form not found at %s", resp.Request.URL)
-	}
-
-	form := findSSOAutoForm(doc, resp.Request.URL.String())
-	if form == nil {
-		return "", nil, errors.New("SAMLRequest form not found")
-	}
-	resp, body, doc, err = c.submitAutoForm(form, resp.Request.URL.String())
-	if err != nil {
-		return "", nil, err
-	}
-
-	resp, body, doc, err = c.completeSSO(resp, body, doc)
-	if err != nil {
-		return "", nil, err
-	}
-
+func (c *WosLoginClient) finishWosLogin(resp *http.Response, body string, doc *goquery.Document) (string, map[string]string, error) {
 	finalURL := resp.Request.URL.String()
+	if isCasDynamicCodePage(finalURL, doc) {
+		return "", nil, &AuthChallengeError{Pending: buildDynamicPending(c, finalURL, doc)}
+	}
 	if isCasLoginPage(finalURL, doc) {
 		msg := casLoginErrorMessage(doc)
 		if msg == "" {
@@ -668,6 +733,7 @@ func (c *WosLoginClient) Login() (string, map[string]string, error) {
 		return "", nil, fmt.Errorf("CAS login failed: %s", msg)
 	}
 
+	sid := c.capturedSID
 	if sid == "" {
 		sid = extractSID(finalURL)
 	}
@@ -690,6 +756,7 @@ func (c *WosLoginClient) Login() (string, map[string]string, error) {
 	}
 
 	log.Printf("=== Login Success! SID=%s (landed on %s) ===\n", sid, finalURL)
+	captureSSOCookies(c.client.Jar)
 
 	cookies := make(map[string]string)
 	for _, domain := range wosCookieHosts {
@@ -699,4 +766,43 @@ func (c *WosLoginClient) Login() (string, map[string]string, error) {
 		}
 	}
 	return sid, cookies, nil
+}
+
+func (c *WosLoginClient) Login() (string, map[string]string, error) {
+	log.Println("=== Starting WoS SSO Login ===")
+	c.service = "wos"
+	c.capturedSID = ""
+	c.installSIDRedirectHook()
+
+	req, err := http.NewRequest("GET", wayflessURL, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	resp, body, doc, err := c.doReq(req)
+	if err != nil {
+		return "", nil, err
+	}
+	if !strings.Contains(body, "SAMLRequest") {
+		// Reused CASTGC may redirect straight into WoS without returning SAMLRequest.
+		if c.capturedSID != "" || extractSID(resp.Request.URL.String()) != "" || extractSID(body) != "" {
+			return c.finishWosLogin(resp, body, doc)
+		}
+		return "", nil, fmt.Errorf("SAMLRequest form not found at %s", resp.Request.URL)
+	}
+
+	form := findSSOAutoForm(doc, resp.Request.URL.String())
+	if form == nil {
+		return "", nil, errors.New("SAMLRequest form not found")
+	}
+	resp, body, doc, err = c.submitAutoForm(form, resp.Request.URL.String())
+	if err != nil {
+		return "", nil, err
+	}
+
+	resp, body, doc, err = c.completeSSO(resp, body, doc)
+	if err != nil {
+		return "", nil, err
+	}
+
+	return c.finishWosLogin(resp, body, doc)
 }

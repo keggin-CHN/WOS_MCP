@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg"
@@ -193,16 +194,26 @@ func (c *CnkiClient) ensureSession() error {
 
 	err := c.login(username, password)
 	if err != nil {
+		var chErr *AuthChallengeError
+		if errors.As(err, &chErr) && chErr.Pending != nil {
+			setPendingAuth(chErr.Pending)
+		}
 		return err
 	}
 
+	return c.persistCookies(username, password)
+}
+
+func (c *CnkiClient) persistCookies(username, password string) error {
+	cfg := LoadConfig()
 	cookieMap := c.exportCookiesToMap()
 	c.injectCookiesFromMap(cookieMap)
 	cfg["cnki_cookies"] = cookieMap
-	SetCredentials(cfg, username, password)
-	SaveConfig(cfg)
-
-	return nil
+	cfg["cnki_last_auth"] = time.Now().Format("2006-01-02 15:04:05")
+	if username != "" && password != "" {
+		SetCredentials(cfg, username, password)
+	}
+	return SaveConfig(cfg)
 }
 
 // ---- CNKI burst-control throttling ----
@@ -327,7 +338,9 @@ func reloginFresh() (*CnkiClient, error) {
 func (c *CnkiClient) login(username string, password string) error {
 	log.Println("Authenticating CNKI via SSO...")
 
+	injectSharedSSOCookies(c.session.Jar)
 	loginClient := NewWosLoginClient(username, password)
+	loginClient.service = "cnki"
 	loginClient.client.Jar = c.session.Jar
 
 	req, _ := http.NewRequest("GET", "https://fsso.cnki.net", nil)
@@ -365,10 +378,28 @@ func (c *CnkiClient) login(username string, password string) error {
 	doc, _ := goquery.NewDocumentFromReader(bytes.NewReader(body))
 	resp, _, finalDoc, err := loginClient.completeSSO(resp, string(body), doc)
 	if err != nil {
+		var chErr *AuthChallengeError
+		if errors.As(err, &chErr) && chErr.Pending != nil {
+			chErr.Pending.Service = "cnki"
+			chErr.Pending.CnkiClient = c
+			return chErr
+		}
 		return fmt.Errorf("CNKI SSO failed: %w", err)
 	}
 
-	finalURL = resp.Request.URL.String()
+	return c.finishLoginAfterSSO(resp, finalDoc)
+}
+
+func (c *CnkiClient) finishLoginAfterSSO(resp *http.Response, finalDoc *goquery.Document) error {
+	finalURL := resp.Request.URL.String()
+	if isCasDynamicCodePage(finalURL, finalDoc) {
+		loginClient := NewWosLoginClient("", "")
+		loginClient.service = "cnki"
+		loginClient.client.Jar = c.session.Jar
+		p := buildDynamicPending(loginClient, finalURL, finalDoc)
+		p.CnkiClient = c
+		return &AuthChallengeError{Pending: p}
+	}
 	if isCasLoginPage(finalURL, finalDoc) {
 		msg := casLoginErrorMessage(finalDoc)
 		if msg == "" {
@@ -393,6 +424,7 @@ func (c *CnkiClient) login(username string, password string) error {
 		log.Println("CNKI fsso callback done (LID/Ecp_ClientId acquired)")
 	}
 
+	captureSSOCookies(c.session.Jar)
 	log.Println("CNKI login successful!")
 	return nil
 }

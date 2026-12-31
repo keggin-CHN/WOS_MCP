@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -42,29 +43,67 @@ func sanitizeQuery(query string) (string, error) {
 }
 
 func backgroundMaintainer() {
-	log.Println("[Background] Session maintainer started.")
-	for {
-		for {
-			_, _, err := ensureWosSession()
-			if err == nil {
-				log.Println("[Background] WOS Session ensured successfully.")
-				break
-			}
-			log.Printf("[Background] WOS Session maintain failed: %v. Retrying in 30s...\n", err)
-			time.Sleep(30 * time.Second)
+	log.Println("[Background] Session maintainer started (challenge-aware).")
+	checkOnce := func() {
+		cfg := LoadConfig()
+		user, pwd := GetCredentials(cfg)
+		if strings.TrimSpace(user) == "" || pwd == "" {
+			log.Println("[Background] 尚未配置账号密码，暂停自动登录保活。")
+			return
+		}
+		if getPendingAuth() != nil {
+			log.Println("[Background] 当前正在等待人工二次认证/验证码，暂停自动保活。")
+			return
+		}
+		if reason := getAuthPaused(); reason != "" {
+			log.Printf("[Background] 自动登录已暂停: %s\n", reason)
+			return
 		}
 
-		for {
-			err := cnkiClient.ensureSession()
-			if err == nil {
-				log.Println("[Background] CNKI Session ensured successfully.")
-				break
+		if _, _, err := ensureWosSession(); err != nil {
+			var chErr *AuthChallengeError
+			if errors.As(err, &chErr) && chErr.Pending != nil {
+				chErr.Pending.Service = "wos"
+				chErr.Pending.ContinueAll = true
+				setPendingAuth(chErr.Pending)
+				emitDesktopEvent("auth:challenge", chErr.Pending.ToPublic())
+				emitDesktopEvent("auth:updated", currentAuthStatus(false))
+				log.Printf("[Background] WoS 认证需要人工步骤，已暂停自动重试: %v\n", err)
+				return
 			}
-			log.Printf("[Background] CNKI Session maintain failed: %v. Retrying in 30s...\n", err)
-			time.Sleep(30 * time.Second)
+			setAuthPaused(err.Error())
+			log.Printf("[Background] WoS 会话维护失败（已暂停自动重试，可在客户端手动登录）: %v\n", err)
+			emitDesktopEvent("auth:updated", currentAuthStatus(false))
+			return
 		}
+		log.Println("[Background] WOS Session ensured successfully.")
 
-		time.Sleep(2 * time.Hour)
+		if err := cnkiClient.ensureSession(); err != nil {
+			var chErr *AuthChallengeError
+			if errors.As(err, &chErr) && chErr.Pending != nil {
+				chErr.Pending.Service = "cnki"
+				setPendingAuth(chErr.Pending)
+				emitDesktopEvent("auth:challenge", chErr.Pending.ToPublic())
+				emitDesktopEvent("auth:updated", currentAuthStatus(false))
+				log.Printf("[Background] CNKI 认证需要人工步骤，已暂停自动重试: %v\n", err)
+				return
+			}
+			setAuthPaused(err.Error())
+			log.Printf("[Background] CNKI 会话维护失败（已暂停自动重试，可在客户端手动登录）: %v\n", err)
+			emitDesktopEvent("auth:updated", currentAuthStatus(false))
+			return
+		}
+		log.Println("[Background] CNKI Session ensured successfully.")
+		emitDesktopEvent("auth:updated", currentAuthStatus(false))
+	}
+
+	// Short initial delay so the desktop window appears instantly first.
+	time.Sleep(2 * time.Second)
+	checkOnce()
+	ticker := time.NewTicker(2 * time.Hour)
+	defer ticker.Stop()
+	for range ticker.C {
+		checkOnce()
 	}
 }
 
@@ -174,93 +213,74 @@ func setupServer() *server.MCPServer {
 }
 
 func main() {
-	// Read config for SSE port
-	cfg := LoadConfig()
-	portF, _ := cfg["port"].(float64)
-	port := int(portF)
-	if port == 0 {
-		port = 5000
-	}
-	listenPublic, _ := cfg["listen_public"].(bool)
-	host := "127.0.0.1"
-	if listenPublic {
-		host = "0.0.0.0"
-	}
-	addr := fmt.Sprintf("%s:%d", host, port)
-
-	// Log file for ongoing diagnostics. Writes to logFile and os.Stderr,
-	// keeping os.Stdout strictly clean for MCP JSON-RPC protocol.
-	logFile := openLogFile()
-	logPath := ""
-	if logFile != nil {
-		logPath = logFile.Name()
-		// MultiWriter stops at the first write error. Write the file first so
-		// stderr becoming invalid after Windows FreeConsole cannot drop logs.
-		log.SetOutput(io.MultiWriter(logFile, os.Stderr))
+	forceStdio := false
+	forceHeadless := false
+	for _, arg := range os.Args[1:] {
+		switch arg {
+		case "--stdio":
+			forceStdio = true
+		case "--headless":
+			forceHeadless = true
+		}
 	}
 
 	isPiped := isStdinPiped()
 
-	if !isPiped {
-		// Interactive / Double-click execution: display banner
-		fmt.Printf("============================================================\n")
-		fmt.Printf(" WOS & CNKI MCP Server  v1.1.0\n")
-		fmt.Printf(" 功能: WoS / CNKI 检索·全文下载·本地 PDF 分页阅读\n")
-		fmt.Printf(" 后台维护: 每 2 小时自动校验并刷新 WOS / CNKI 登录 Cookie\n")
-		fmt.Printf(" ------------------------------------------------------------\n")
-		fmt.Printf(" SSE 端点 : http://%s/sse\n", addr)
-		if logPath != "" {
-			fmt.Printf(" 日志文件 : %s\n", logPath)
+	// Log file for ongoing diagnostics. Writes to logRingWriter -> logFile (and
+	// os.Stderr in headless/stdio mode), keeping os.Stdout strictly clean for MCP JSON-RPC.
+	logFile := openLogFile()
+	if forceStdio || forceHeadless || isPiped {
+		if logFile != nil {
+			log.SetOutput(&logRingWriter{underlying: io.MultiWriter(logFile, os.Stderr)})
 		} else {
-			fmt.Printf(" 日志文件 : (打开失败, 输出保持到当前终端)\n")
+			log.SetOutput(&logRingWriter{underlying: os.Stderr})
 		}
-		fmt.Printf(" ------------------------------------------------------------\n")
-		fmt.Printf(" 本窗口将在 5 秒后自动关闭, 服务转为后台静默运行。\n")
-		fmt.Printf(" 需要停止时, 请在任务管理器中结束 wos_mcp_go.exe\n")
-		fmt.Printf("============================================================\n")
 
-		// Close the console window 5s after launch so the server keeps running
-		// silently in the background (Windows only; no-op elsewhere).
+		cfg := LoadConfig()
+		port := getInt(cfg, "port", 5000)
+		listenPublic, _ := cfg["listen_public"].(bool)
+		host := "127.0.0.1"
+		if listenPublic {
+			host = "0.0.0.0"
+		}
+		addr := fmt.Sprintf("%s:%d", host, port)
+
+		log.Printf("[Main] Running in headless/stdio MCP mode (SSE on %s)\n", addr)
+		go backgroundMaintainer()
 		go func() {
-			time.Sleep(5 * time.Second)
-			if logFile != nil {
-				log.SetOutput(logFile)
+			for {
+				log.Printf("[SSE] Starting SSE server on %s\n", addr)
+				sseServer := server.NewSSEServer(setupServer())
+				if err := sseServer.Start(addr); err != nil {
+					log.Printf("[SSE] Server error: %v. Restarting in 2s...\n", err)
+					time.Sleep(2 * time.Second)
+				} else {
+					break
+				}
 			}
-			detachConsole()
 		}()
-	} else {
-		log.Printf("[Main] Stdio pipe detected; running in Stdio MCP mode (SSE also active on %s)\n", addr)
-	}
 
-	go backgroundMaintainer()
-
-	// Start SSE server with automatic retry/recovery loop
-	go func() {
-		for {
-			log.Printf("[SSE] Starting SSE server on %s\n", addr)
-			sseServer := server.NewSSEServer(setupServer())
-			if err := sseServer.Start(addr); err != nil {
-				log.Printf("[SSE] Server error: %v. Restarting in 2s...\n", err)
-				time.Sleep(2 * time.Second)
-			} else {
-				break
+		if forceStdio || isPiped {
+			log.Println("[Stdio] Starting MCP server on stdio...")
+			if err := server.ServeStdio(setupServer()); err != nil {
+				log.Printf("[Stdio] Stdio session ended: %v\n", err)
 			}
+			return
 		}
-	}()
 
-	if isPiped {
-		// Stdio MCP mode: run Stdio server on main thread
-		log.Println("[Stdio] Starting MCP server on stdio...")
-		if err := server.ServeStdio(setupServer()); err != nil {
-			log.Printf("[Stdio] Stdio session ended: %v\n", err)
-		}
-	} else {
-		// Standalone execution: wait for exit signal
 		sigChan := make(chan os.Signal, 1)
 		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 		<-sigChan
 		log.Println("[Main] Server shutting down.")
+		return
 	}
+
+	if logFile != nil {
+		log.SetOutput(&logRingWriter{underlying: logFile})
+	} else {
+		log.SetOutput(&logRingWriter{underlying: io.Discard})
+	}
+	runDesktopGUI()
 }
 
 // openLogFile opens (or truncates) the debug log file in overwrite mode.
@@ -312,10 +332,12 @@ func searchLiteratureHandler(ctx context.Context, request mcp.CallToolRequest) (
 	}
 
 	log.Printf("[MCP] search_literature called: query=%q, limit=%d\n", query, limit)
+	startedAt := time.Now()
 
 	sid, cookies, err := ensureWosSession()
 	if err != nil {
 		log.Printf("[MCP Error] search_literature ensureWosSession failed: %v\n", err)
+		RecordActivity("search", "wos", "MCP WoS 检索失败", query, time.Since(startedAt).Milliseconds(), "error")
 		return mcp.NewToolResultError(fmt.Sprintf("Session error: %v", err)), nil
 	}
 
@@ -466,6 +488,7 @@ func searchLiteratureHandler(ctx context.Context, request mcp.CallToolRequest) (
 		i++
 	}
 
+	RecordActivity("search", "wos", "MCP WoS 检索: "+query, fmt.Sprintf("返回 %d 条（共 %d 条）", i-1, totalResults), time.Since(startedAt).Milliseconds(), "ok")
 	return metadataResult(out, next...), nil
 }
 

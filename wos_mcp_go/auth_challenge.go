@@ -1,0 +1,1096 @@
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/PuerkitoBio/goquery"
+)
+
+const (
+	ChallengeNone        = "none"
+	ChallengeDynamic     = "dynamic_code"
+	ChallengeCaptcha     = "captcha"
+	ChallengeDeviceTrust = "device_trust"
+	ChallengeCredError   = "credentials_error"
+)
+
+// AuthChallenge describes an interactive verification step required by NJFU CAS.
+type AuthChallenge struct {
+	ID              string `json:"id"`
+	Service         string `json:"service"` // "wos", "cnki", or "all"
+	Kind            string `json:"kind"`    // "none", "dynamic_code", "captcha", "device_trust"
+	Message         string `json:"message"`
+	Execution       string `json:"execution,omitempty"`
+	CaptchaImageB64 string `json:"captcha_image,omitempty"`
+	DynamicSent     bool   `json:"dynamic_sent"`
+	DynamicHint     string `json:"dynamic_hint,omitempty"`
+	CodeField       string `json:"code_field,omitempty"`
+	EventID         string `json:"event_id,omitempty"`
+	Phone           string `json:"phone,omitempty"`
+	NeedPhoneInput  bool   `json:"need_phone_input,omitempty"`
+	SendURL         string `json:"send_url,omitempty"`
+	PageURL         string `json:"page_url,omitempty"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+// PendingAuthSession stores the live HTTP session waiting for user input.
+type PendingAuthSession struct {
+	ID           string
+	Service      string // current service being authenticated ("wos" or "cnki")
+	ContinueAll  bool   // whether to proceed to CNKI after WoS succeeds
+	Client       *WosLoginClient
+	CnkiClient   *CnkiClient
+	Kind         string
+	PageURL      string
+	FormAction   string
+	Execution    string
+	Salt         string
+	CodeField    string
+	EventID      string
+	Phone        string
+	SendURL      string
+	SendParams   map[string]string
+	Fields       url.Values
+	DynamicSent  bool
+	DynamicHint  string
+	Message      string
+	CaptchaImage string
+	CreatedAt    time.Time
+}
+
+// AuthChallengeError is returned by pure-protocol SSO when CAS requests an
+// interactive verification step (SMS/WeChat/CPDaily dynamic code, captcha, or device trust).
+type AuthChallengeError struct {
+	Pending *PendingAuthSession
+}
+
+func (e *AuthChallengeError) Error() string {
+	if e == nil || e.Pending == nil {
+		return "统一认证需要人工验证"
+	}
+	if e.Pending.Message != "" {
+		return e.Pending.Message
+	}
+	switch e.Pending.Kind {
+	case ChallengeDynamic:
+		return "统一认证需要手机/企业微信动态验证码（二次认证）"
+	case ChallengeCaptcha:
+		return "统一认证需要输入图形验证码"
+	case ChallengeDeviceTrust:
+		return "检测到新的登录设备，请选择「设为可信任设备」或「仅登录一次」"
+	default:
+		return "统一认证需要人工验证"
+	}
+}
+
+var (
+	pendingAuthMu sync.Mutex
+	pendingAuth   *PendingAuthSession
+
+	// authPausedReason prevents background maintainer from hammering CAS when
+	// user interaction or credential correction is required.
+	authPausedMu     sync.Mutex
+	authPausedReason string
+
+	// sharedSSOCookies stores CAS/IdP cookies obtained in the latest successful
+	// login so the second service (e.g. CNKI after WoS) can reuse CASTGC silently.
+	sharedSSOMu      sync.Mutex
+	sharedSSOCookies map[string][]*http.Cookie
+	sharedSSOAt      time.Time
+
+	jsRedirectRe  = regexp.MustCompile(`(?:(?:window|top|self)\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]|(?:(?:window|top|self)\.)?location\.(?:replace|assign)\(\s*['"]([^'"]+)['"]`)
+	metaRefreshRe = regexp.MustCompile(`(?i)url\s*=\s*([^"';\s]+)`)
+)
+
+func setAuthPaused(reason string) {
+	authPausedMu.Lock()
+	authPausedReason = reason
+	authPausedMu.Unlock()
+}
+
+func getAuthPaused() string {
+	authPausedMu.Lock()
+	defer authPausedMu.Unlock()
+	return authPausedReason
+}
+
+func clearPendingAuth() {
+	pendingAuthMu.Lock()
+	pendingAuth = nil
+	pendingAuthMu.Unlock()
+}
+
+func setPendingAuth(p *PendingAuthSession) {
+	pendingAuthMu.Lock()
+	pendingAuth = p
+	pendingAuthMu.Unlock()
+	if p != nil {
+		setAuthPaused(p.Message)
+	}
+}
+
+func getPendingAuth() *PendingAuthSession {
+	pendingAuthMu.Lock()
+	defer pendingAuthMu.Unlock()
+	return pendingAuth
+}
+
+func (p *PendingAuthSession) ToPublic() *AuthChallenge {
+	if p == nil {
+		return nil
+	}
+	svc := p.Service
+	if p.ContinueAll {
+		svc = "all"
+	}
+	needPhone := p.Kind == ChallengeDynamic && p.EventID == "doubleSubmit" && strings.TrimSpace(p.Phone) == ""
+	return &AuthChallenge{
+		ID:              p.ID,
+		Service:         svc,
+		Kind:            p.Kind,
+		Message:         p.Message,
+		Execution:       p.Execution,
+		CaptchaImageB64: p.CaptchaImage,
+		DynamicSent:     p.DynamicSent,
+		DynamicHint:     p.DynamicHint,
+		CodeField:       p.CodeField,
+		EventID:         p.EventID,
+		Phone:           p.Phone,
+		NeedPhoneInput:  needPhone,
+		SendURL:         p.SendURL,
+		PageURL:         p.PageURL,
+		UpdatedAt:       time.Now().Format("2006-01-02 15:04:05"),
+	}
+}
+
+func captureSSOCookies(jar http.CookieJar) {
+	if jar == nil {
+		return
+	}
+	hosts := []string{
+		"https://uia.njfu.edu.cn",
+		"https://idp-lib.njfu.edu.cn",
+	}
+	snap := make(map[string][]*http.Cookie, len(hosts))
+	persisted := make(map[string]string)
+	for _, h := range hosts {
+		u, err := url.Parse(h)
+		if err != nil {
+			continue
+		}
+		var copied []*http.Cookie
+		for _, ck := range jar.Cookies(u) {
+			c := *ck
+			copied = append(copied, &c)
+			if strings.EqualFold(u.Hostname(), "uia.njfu.edu.cn") && ck.Name != "" && ck.Value != "" {
+				persisted[ck.Name] = ck.Value
+			}
+		}
+		if len(copied) > 0 {
+			snap[h] = copied
+		}
+	}
+	if len(snap) > 0 {
+		sharedSSOMu.Lock()
+		sharedSSOCookies = snap
+		sharedSSOAt = time.Now()
+		sharedSSOMu.Unlock()
+	}
+	if len(persisted) > 0 {
+		cfg := LoadConfig()
+		cfg["uia_cookies"] = persisted
+		_ = SaveConfig(cfg)
+	}
+}
+
+func injectSharedSSOCookies(jar http.CookieJar) {
+	if jar == nil {
+		return
+	}
+	// Restore persisted UIA cookies (including device trust cookie) first.
+	cfg := LoadConfig()
+	if uiaMap := getMap(cfg, "uia_cookies"); len(uiaMap) > 0 {
+		if u, err := url.Parse("https://uia.njfu.edu.cn"); err == nil {
+			var cks []*http.Cookie
+			for k, v := range uiaMap {
+				if vs, ok := v.(string); ok && vs != "" {
+					cks = append(cks, &http.Cookie{Name: k, Value: vs, Path: "/"})
+				}
+			}
+			if len(cks) > 0 {
+				jar.SetCookies(u, cks)
+			}
+		}
+	}
+
+	sharedSSOMu.Lock()
+	defer sharedSSOMu.Unlock()
+	if len(sharedSSOCookies) == 0 || time.Since(sharedSSOAt) > 2*time.Hour {
+		return
+	}
+	for h, cks := range sharedSSOCookies {
+		u, err := url.Parse(h)
+		if err != nil {
+			continue
+		}
+		var copied []*http.Cookie
+		for _, ck := range cks {
+			c := *ck
+			copied = append(copied, &c)
+		}
+		jar.SetCookies(u, copied)
+	}
+}
+
+func clearSharedSSOCookies() {
+	sharedSSOMu.Lock()
+	sharedSSOCookies = nil
+	sharedSSOAt = time.Time{}
+	sharedSSOMu.Unlock()
+}
+
+// isCasDeviceTrustPage detects the 2026 NJFU CAS "new device detected" prompt
+// (casTrustDeviceView.jsp / deviceTrust.js) whose WebFlow events are
+// trustDevice (remember) and trustOnce (sign in once).
+func isCasDeviceTrustPage(pageURL, body string, doc *goquery.Document) bool {
+	u, err := url.Parse(pageURL)
+	if err != nil || !strings.EqualFold(u.Hostname(), "uia.njfu.edu.cn") {
+		return false
+	}
+	// Ignore initial login page that merely loads deviceTrust.js as a static script.
+	if findCasLoginForm(doc) != nil {
+		return false
+	}
+	if strings.Contains(body, "检测到新的登录设备") ||
+		strings.Contains(body, "New sign-in device detected") ||
+		strings.Contains(body, "设为可信任设备") ||
+		strings.Contains(body, "casTrustDeviceView") ||
+		strings.Contains(body, "openDeviceTrustModal") {
+		return true
+	}
+	if doc != nil {
+		matched := false
+		doc.Find("input[name='_eventId'], button[name='_eventId']").EachWithBreak(func(_ int, s *goquery.Selection) bool {
+			v := selValue(s, "value")
+			if v == "trustDevice" || v == "trustOnce" {
+				matched = true
+				return false
+			}
+			return true
+		})
+		return matched
+	}
+	return false
+}
+
+// buildDeviceTrustPending builds a pending challenge for the CAS device trust prompt.
+func buildDeviceTrustPending(client *WosLoginClient, pageURL string, doc *goquery.Document) *PendingAuthSession {
+	action := pageURL
+	execVal := ""
+	fields := url.Values{}
+	if doc != nil {
+		var form *goquery.Selection
+		doc.Find("form").EachWithBreak(func(_ int, s *goquery.Selection) bool {
+			if s.Find("input[name='execution']").Length() > 0 {
+				form = s
+				return false
+			}
+			return true
+		})
+		if form != nil {
+			action = resolveAction(pageURL, selValue(form, "action"))
+			fields = casFields(form)
+			execVal = strings.TrimSpace(fields.Get("execution"))
+		}
+	}
+	return &PendingAuthSession{
+		ID:         fmt.Sprintf("auth-%d", time.Now().UnixNano()),
+		Service:    client.service,
+		Client:     client,
+		Kind:       ChallengeDeviceTrust,
+		PageURL:    pageURL,
+		FormAction: action,
+		Execution:  execVal,
+		Fields:     fields,
+		Message:    "检测到新的登录设备，请选择「设为可信任设备」或「仅登录一次」以继续登录",
+		CreatedAt:  time.Now(),
+	}
+}
+
+// submitDeviceTrustChoice submits either trustDevice or trustOnce to CAS WebFlow.
+func submitDeviceTrustChoice(p *PendingAuthSession, trust bool) (*http.Response, string, *goquery.Document, error) {
+	data := url.Values{}
+	for k, vals := range p.Fields {
+		for _, v := range vals {
+			data.Add(k, v)
+		}
+	}
+	eventID := "trustOnce"
+	if trust {
+		eventID = "trustDevice"
+	}
+	if p.Execution != "" {
+		data.Set("execution", p.Execution)
+	}
+	data.Set("_eventId", eventID)
+
+	action := p.FormAction
+	if action == "" {
+		action = p.PageURL
+	}
+	log.Printf("[CAS DeviceTrust] 提交设备信任选择: event=%s action=%s\n", eventID, action)
+	req, err := http.NewRequest("POST", action, strings.NewReader(data.Encode()))
+	if err != nil {
+		return nil, "", nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://uia.njfu.edu.cn")
+	req.Header.Set("Referer", p.PageURL)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+
+	resp, body, doc, err := p.Client.doReq(req)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return p.Client.completeSSOFrom(resp, body, doc, true)
+}
+
+// findCasDynamicCodeForm detects the NJFU CAS SMS/WeChat/CPDaily/OTP secondary
+// authentication page before generic form auto-submission can misfire.
+func findCasDynamicCodeForm(doc *goquery.Document) (*goquery.Selection, string) {
+	if doc == nil {
+		return nil, ""
+	}
+	if form := doc.Find("form#casDynamicLoginForm"); form.Length() > 0 {
+		field := "dynamicCode"
+		if form.Find("input[name='smscode']").Length() > 0 && form.Find("input[name='dynamicCode']").Length() == 0 {
+			field = "smscode"
+		}
+		return form.First(), field
+	}
+	// Do not misclassify secondary tabs (fm2/fmotp) on the main login page.
+	if findCasLoginForm(doc) != nil {
+		return nil, ""
+	}
+	var found *goquery.Selection
+	var fieldName string
+	doc.Find("form").EachWithBreak(func(_ int, s *goquery.Selection) bool {
+		// Check NJFU CAS double-factor form (_eventId=doubleSubmit or camelCase smsCode).
+		for _, candidate := range []string{"smsCode", "dynamicCode", "smscode", "otpCode"} {
+			if s.Find(fmt.Sprintf("input[name='%s']", candidate)).Length() > 0 {
+				found = s
+				fieldName = candidate
+				return false
+			}
+		}
+		if s.Find("input[name='_eventId'][value='doubleSubmit']").Length() > 0 {
+			found = s
+			fieldName = "smsCode"
+			return false
+		}
+		return true
+	})
+	return found, fieldName
+}
+
+var ajaxSendURLRe = regexp.MustCompile(`(?i)(?:contextPath\s*\+\s*["']|["'])((?:/authserver)?/[^"'\s]*(?:sendSms|sendDouble|doubleAuth|sendCode|getDynamicCode|smsCode|sendMsg)[^"'\s]*)["']`)
+
+// extractDoubleAuthSendURL inspects inline scripts on the CAS doubleSubmit page
+// to locate the exact SMS dispatch endpoint used by this CAS deployment.
+func extractDoubleAuthSendURL(pageURL string, doc *goquery.Document) string {
+	if doc == nil {
+		return ""
+	}
+	var chosen string
+	doc.Find("script:not([src])").EachWithBreak(func(_ int, s *goquery.Selection) bool {
+		matches := ajaxSendURLRe.FindAllStringSubmatch(s.Text(), -1)
+		for _, m := range matches {
+			path := strings.TrimSpace(m[1])
+			if path == "" || strings.Contains(path, ".js") || strings.Contains(path, ".css") {
+				continue
+			}
+			if strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "/authserver/") {
+				path = "/authserver" + path
+			}
+			chosen = resolveAction(pageURL, path)
+			return false
+		}
+		return true
+	})
+	return chosen
+}
+
+func isCasDynamicCodePage(pageURL string, doc *goquery.Document) bool {
+	u, err := url.Parse(pageURL)
+	if err != nil || !strings.EqualFold(u.Hostname(), "uia.njfu.edu.cn") {
+		return false
+	}
+	form, _ := findCasDynamicCodeForm(doc)
+	return form != nil
+}
+
+// describeCASPageForLog produces a redacted diagnostic summary of an unexpected
+// CAS page (never prints passwords, cookies, or full JWT execution tokens).
+func describeCASPageForLog(pageURL string, doc *goquery.Document) string {
+	if doc == nil {
+		return "empty document"
+	}
+	title := strings.TrimSpace(doc.Find("title").First().Text())
+	var parts []string
+	if title != "" {
+		parts = append(parts, "title="+title)
+	}
+	if errMsg := casLoginErrorMessage(doc); errMsg != "" {
+		parts = append(parts, "msg="+errMsg)
+	}
+	doc.Find("form").Each(func(i int, f *goquery.Selection) {
+		if i >= 4 {
+			return
+		}
+		fid := selValue(f, "id")
+		action := selValue(f, "action")
+		if idx := strings.Index(action, "?"); idx > 0 {
+			action = action[:idx]
+		}
+		var inputs []string
+		f.Find("input, button").Each(func(_ int, el *goquery.Selection) {
+			name := selValue(el, "name")
+			typ := selValue(el, "type")
+			if name == "" && typ == "" {
+				return
+			}
+			desc := name
+			if typ != "" {
+				desc += ":" + typ
+			}
+			if name == "_eventId" {
+				if v := selValue(el, "value"); v != "" {
+					desc += "=" + v
+				}
+			}
+			inputs = append(inputs, desc)
+		})
+		parts = append(parts, fmt.Sprintf("form[%s action=%s inputs=%v]", fid, action, inputs))
+	})
+	snippet := strings.Join(strings.Fields(doc.Find("body").Text()), " ")
+	runes := []rune(snippet)
+	if len(runes) > 160 {
+		snippet = string(runes[:160]) + "..."
+	}
+	if snippet != "" {
+		parts = append(parts, "text="+snippet)
+	}
+	return strings.Join(parts, " | ")
+}
+
+// hasVisibleCaptchaInput checks whether the CAS login form visibly asks for an
+// image captcha code (skipping hidden placeholder inputs inside display:none nodes).
+func hasVisibleCaptchaInput(form *goquery.Selection) bool {
+	if form == nil {
+		return false
+	}
+	found := false
+	form.Find("input[name='captchaResponse'], input[name='captcha'], input#captchaResponse").EachWithBreak(func(_ int, s *goquery.Selection) bool {
+		typ := strings.ToLower(selValue(s, "type"))
+		if typ == "hidden" {
+			return true
+		}
+		hidden := false
+		for cur := s; cur.Length() > 0; cur = cur.Parent() {
+			style := strings.ToLower(strings.ReplaceAll(selValue(cur, "style"), " ", ""))
+			if strings.Contains(style, "display:none") || strings.Contains(style, "visibility:hidden") {
+				hidden = true
+				break
+			}
+			if goquery.NodeName(cur) == "form" {
+				break
+			}
+		}
+		if !hidden {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// extractDynamicHint pulls any helpful hint text (like masked mobile info) from
+// the dynamic code verification page.
+func extractDynamicHint(doc *goquery.Document, form *goquery.Selection) string {
+	for _, sel := range []string{"#dynamicCodeTip", ".dynamic-tip", "#mobile", "#sendTip", ".auth-tip", "p.tip"} {
+		if txt := strings.TrimSpace(doc.Find(sel).First().Text()); txt != "" && len([]rune(txt)) <= 120 {
+			return txt
+		}
+	}
+	if form != nil {
+		if txt := strings.TrimSpace(form.Find("span.help-block, div.tip").First().Text()); txt != "" && len([]rune(txt)) <= 120 {
+			return txt
+		}
+	}
+	return ""
+}
+
+// checkNeedCaptcha queries CAS authserver/needCaptcha.html within the same session.
+func (c *WosLoginClient) checkNeedCaptcha(pageURL, username string) bool {
+	u, err := url.Parse(pageURL)
+	if err != nil || !strings.EqualFold(u.Hostname(), "uia.njfu.edu.cn") {
+		return false
+	}
+	target := fmt.Sprintf("https://uia.njfu.edu.cn/authserver/needCaptcha.html?username=%s&_=%d",
+		url.QueryEscape(strings.TrimSpace(username)), time.Now().UnixMilli())
+	req, err := http.NewRequest("GET", target, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("Referer", pageURL)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(string(raw)), "true")
+}
+
+// fetchCaptchaImage downloads authserver/captcha.html in the same session and
+// returns a data URI suitable for direct rendering inside the native desktop client.
+func (c *WosLoginClient) fetchCaptchaImage(pageURL string) (string, error) {
+	referer := pageURL
+	if referer == "" {
+		referer = "https://uia.njfu.edu.cn/authserver/login"
+	}
+	target := fmt.Sprintf("https://uia.njfu.edu.cn/authserver/captcha.html?ts=%d", time.Now().UnixMilli())
+	req, err := http.NewRequest("GET", target, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Accept", "image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8")
+	req.Header.Set("Referer", referer)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("captcha HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) == 0 {
+		return "", errors.New("empty captcha image")
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" || !strings.HasPrefix(strings.ToLower(ct), "image/") {
+		ct = http.DetectContentType(raw)
+	}
+	if i := strings.Index(ct, ";"); i > 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	return "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// sendDynamicCodeOnPending calls the appropriate NJFU CAS SMS/dynamic-code
+// dispatch endpoint (doubleSubmit/smsLogin/sendSms or legacy getDynamicCode.do)
+// using the live pending HTTP session.
+func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok bool, msg string, mobile string, err error) {
+	if p == nil || p.Client == nil {
+		return false, "", "", errors.New("当前没有待处理的二次验证会话")
+	}
+
+	phone := strings.TrimSpace(phoneOverride)
+	if phone == "" {
+		phone = strings.TrimSpace(p.Phone)
+	}
+	if phone != "" {
+		p.Phone = phone
+	}
+
+	// Build candidate endpoints depending on the form type discovered on step 3.
+	type candidate struct {
+		endpoint string
+		data     url.Values
+		mode     string // "sms" or "dynamic"
+	}
+	var cands []candidate
+	if p.SendURL != "" {
+		d := url.Values{}
+		if phone != "" {
+			d.Set("request_username", phone)
+			d.Set("phone", phone)
+			d.Set("mobile", phone)
+		}
+		d.Set("username", strings.TrimSpace(p.Client.username))
+		d.Set("userName", strings.TrimSpace(p.Client.username))
+		if lt := strings.TrimSpace(p.Fields.Get("loginType")); lt != "" {
+			d.Set("loginType", lt)
+		}
+		if tp := strings.TrimSpace(p.Fields.Get("type")); tp != "" {
+			d.Set("type", tp)
+		}
+		d.Set("isEn", "false")
+		cands = append(cands, candidate{p.SendURL, d, "sms"})
+	}
+	if p.EventID == "doubleSubmit" || p.CodeField == "smsCode" || p.CodeField == "smscode" {
+		d := url.Values{}
+		targetUser := phone
+		if targetUser == "" {
+			targetUser = strings.TrimSpace(p.Client.username)
+		}
+		d.Set("request_username", targetUser)
+		if phone != "" {
+			d.Set("phone", phone)
+		}
+		d.Set("username", strings.TrimSpace(p.Client.username))
+		d.Set("userName", strings.TrimSpace(p.Client.username))
+		if lt := strings.TrimSpace(p.Fields.Get("loginType")); lt != "" {
+			d.Set("loginType", lt)
+		}
+		if tp := strings.TrimSpace(p.Fields.Get("type")); tp != "" {
+			d.Set("type", tp)
+		}
+		d.Set("isEn", "false")
+		cands = append(cands, candidate{"https://uia.njfu.edu.cn/authserver/smsLogin/sendSms", d, "sms"})
+	}
+
+	dyn := url.Values{}
+	dyn.Set("userName", strings.TrimSpace(p.Client.username))
+	dyn.Set("authCodeTypeName", "reAuthDynamicCodeType")
+	cands = append(cands, candidate{"https://uia.njfu.edu.cn/authserver/getDynamicCode.do", dyn, "dynamic"})
+
+	var lastErrMsg string
+	seen := map[string]bool{}
+	for _, cand := range cands {
+		if seen[cand.endpoint] {
+			continue
+		}
+		seen[cand.endpoint] = true
+
+		log.Printf("[CAS 2FA] 请求发送验证码: url=%s mode=%s phonePresent=%v\n", cand.endpoint, cand.mode, phone != "")
+		req, reqErr := http.NewRequest("POST", cand.endpoint, strings.NewReader(cand.data.Encode()))
+		if reqErr != nil {
+			continue
+		}
+		req.Header.Set("User-Agent", userAgent)
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", "https://uia.njfu.edu.cn")
+		req.Header.Set("Referer", p.PageURL)
+		req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
+
+		resp, doErr := p.Client.client.Do(req)
+		if doErr != nil {
+			lastErrMsg = doErr.Error()
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+
+		bodyTrim := strings.TrimSpace(string(body))
+		log.Printf("[CAS 2FA] 发送接口响应: url=%s http=%d body=%s\n", cand.endpoint, resp.StatusCode, truncateRunes(bodyTrim, 220))
+		if resp.StatusCode != http.StatusOK {
+			lastErrMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			continue
+		}
+
+		// Handle modern /smsLogin/sendSms JSON: {success, errormsg, msg, mobile}
+		var rawMap map[string]any
+		if err := json.Unmarshal(body, &rawMap); err == nil {
+			if succ, hasSucc := rawMap["success"].(bool); hasSucc {
+				m, _ := rawMap["mobile"].(string)
+				if m == "" {
+					m = phone
+				}
+				if succ {
+					hint := "短信验证码已发送"
+					if msgStr, _ := rawMap["msg"].(string); msgStr != "" {
+						hint = msgStr
+					}
+					if m != "" {
+						hint = fmt.Sprintf("%s（%s）", hint, m)
+					}
+					p.DynamicSent = true
+					p.DynamicHint = hint
+					p.Message = hint
+					return true, hint, m, nil
+				}
+				errText, _ := rawMap["errormsg"].(string)
+				if errText == "" {
+					errText, _ = rawMap["msg"].(string)
+				}
+				if errText == "" {
+					errText = "验证码发送失败"
+				}
+				return false, errText, m, nil
+			}
+			// Handle legacy getDynamicCode.do JSON: {res, returnMessage, mobile}
+			if resStr, _ := rawMap["res"].(string); resStr != "" {
+				retMsg, _ := rawMap["returnMessage"].(string)
+				m, _ := rawMap["mobile"].(string)
+				if resStr == "success" || resStr == "wechat_success" || resStr == "cpdaily_success" {
+					hint := retMsg
+					if hint == "" {
+						hint = "动态码已发送"
+					}
+					if m != "" {
+						hint = fmt.Sprintf("%s（%s）", hint, m)
+					}
+					p.DynamicSent = true
+					p.DynamicHint = hint
+					p.Message = hint
+					return true, retMsg, m, nil
+				}
+				if retMsg == "" {
+					retMsg = "动态码发送失败（" + resStr + "）"
+				}
+				lastErrMsg = retMsg
+				continue
+			}
+			// Handle generic {code: 0 / 200, message/msg}
+			if codeVal, hasCode := rawMap["code"].(float64); hasCode && (codeVal == 0 || codeVal == 200) {
+				msgStr, _ := rawMap["msg"].(string)
+				if msgStr == "" {
+					msgStr, _ = rawMap["message"].(string)
+				}
+				if msgStr == "" {
+					msgStr = "验证码已发送"
+				}
+				p.DynamicSent = true
+				p.DynamicHint = msgStr
+				p.Message = msgStr
+				return true, msgStr, phone, nil
+			}
+		}
+		lastErrMsg = bodyTrim
+	}
+	if lastErrMsg == "" {
+		lastErrMsg = "未找到可用的验证码发送接口"
+	}
+	return false, lastErrMsg, phone, nil
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "..."
+}
+
+// buildDynamicPending constructs the pending challenge state from a CAS dynamic code / doubleSubmit page.
+func buildDynamicPending(client *WosLoginClient, pageURL string, doc *goquery.Document) *PendingAuthSession {
+	form, codeField := findCasDynamicCodeForm(doc)
+	if codeField == "" {
+		codeField = "dynamicCode"
+	}
+	action := pageURL
+	execVal := "e1s2"
+	eventID := "submit"
+	phoneVal := ""
+	fields := url.Values{}
+	if form != nil {
+		action = resolveAction(pageURL, selValue(form, "action"))
+		fields = casFields(form)
+		if v := strings.TrimSpace(fields.Get("execution")); v != "" {
+			execVal = v
+		}
+		if v := strings.TrimSpace(fields.Get("_eventId")); v != "" {
+			eventID = v
+		}
+		phoneVal = strings.TrimSpace(fields.Get("phone"))
+	}
+	sendURL := extractDoubleAuthSendURL(pageURL, doc)
+	if sendURL != "" {
+		log.Printf("[CAS 2FA] 从页面脚本提取到短信发送端点: %s\n", sendURL)
+	}
+	hint := extractDynamicHint(doc, form)
+	msg := "统一认证触发双因素二次验证，请先点击「发送动态码」并输入收到的短信验证码"
+	if eventID == "doubleSubmit" && phoneVal != "" {
+		msg = fmt.Sprintf("统一认证需要双因素短信验证（绑定手机号：%s），请点击「发送动态码」", phoneVal)
+	} else if codeField == "otpCode" {
+		msg = "统一认证触发一次性口令（OTP）验证，请输入动态口令"
+	}
+	if errMsg := casLoginErrorMessage(doc); errMsg != "" {
+		msg = errMsg
+	} else if hint != "" {
+		msg = hint
+	}
+	return &PendingAuthSession{
+		ID:          fmt.Sprintf("auth-%d", time.Now().UnixNano()),
+		Service:     client.service,
+		Client:      client,
+		Kind:        ChallengeDynamic,
+		PageURL:     pageURL,
+		FormAction:  action,
+		Execution:   execVal,
+		CodeField:   codeField,
+		EventID:     eventID,
+		Phone:       phoneVal,
+		SendURL:     sendURL,
+		Fields:      fields,
+		DynamicHint: hint,
+		Message:     msg,
+		CreatedAt:   time.Now(),
+	}
+}
+
+// buildCaptchaPending downloads a fresh captcha image and builds a pending challenge state.
+func buildCaptchaPending(client *WosLoginClient, pageURL, body string, doc *goquery.Document, msg string) (*PendingAuthSession, error) {
+	form := findCasLoginForm(doc)
+	action := pageURL
+	fields := url.Values{}
+	if form != nil {
+		action = resolveAction(pageURL, selValue(form, "action"))
+		fields = casFields(form)
+	}
+	salt := extractCasSalt(form, body)
+	imgURI, err := client.fetchCaptchaImage(pageURL)
+	if err != nil {
+		return nil, fmt.Errorf("获取图形验证码失败: %w", err)
+	}
+	if msg == "" {
+		msg = "统一认证需要输入图形验证码"
+	}
+	return &PendingAuthSession{
+		ID:           fmt.Sprintf("auth-%d", time.Now().UnixNano()),
+		Service:      client.service,
+		Client:       client,
+		Kind:         ChallengeCaptcha,
+		PageURL:      pageURL,
+		FormAction:   action,
+		Execution:    fields.Get("execution"),
+		Salt:         salt,
+		Fields:       fields,
+		Message:      msg,
+		CaptchaImage: imgURI,
+		CreatedAt:    time.Now(),
+	}, nil
+}
+
+// extractJSRedirect finds safe HTTP(S) JS or meta-refresh redirects used by the
+// updated CAS/authcenter callback pages.
+func extractJSRedirect(pageURL string, doc *goquery.Document) string {
+	if doc == nil {
+		return ""
+	}
+	candidates := []string{}
+	doc.Find("script:not([src])").Each(func(_ int, s *goquery.Selection) {
+		text := s.Text()
+		if matches := jsRedirectRe.FindAllStringSubmatch(text, -1); len(matches) > 0 {
+			for _, m := range matches {
+				if m[1] != "" {
+					candidates = append(candidates, m[1])
+				} else if m[2] != "" {
+					candidates = append(candidates, m[2])
+				}
+			}
+		}
+	})
+	doc.Find("meta[http-equiv]").Each(func(_ int, s *goquery.Selection) {
+		if strings.EqualFold(selValue(s, "http-equiv"), "refresh") {
+			if m := metaRefreshRe.FindStringSubmatch(selValue(s, "content")); len(m) > 1 {
+				candidates = append(candidates, m[1])
+			}
+		}
+	})
+	for _, raw := range candidates {
+		raw = strings.TrimSpace(strings.ReplaceAll(raw, "&amp;", "&"))
+		if raw == "" || strings.HasPrefix(strings.ToLower(raw), "javascript:") {
+			continue
+		}
+		target := resolveAction(pageURL, raw)
+		u, err := url.Parse(target)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			continue
+		}
+		if !hostAllowedForRedirect(u.Hostname()) {
+			continue
+		}
+		if target == pageURL {
+			continue
+		}
+		return target
+	}
+	return ""
+}
+
+func hostAllowedForRedirect(host string) bool {
+	h := strings.ToLower(host)
+	return ssoFormHosts[h] || h == "ds.carsi.edu.cn" || h == "kns.cnki.net"
+}
+
+// extractCasSalt extracts the AES encryption salt if present on the CAS page.
+func extractCasSalt(form *goquery.Selection, body string) string {
+	if form != nil {
+		for _, id := range []string{"pwdDefaultEncryptSalt", "dynamicPwdEncryptSalt"} {
+			if sel := form.Find(fmt.Sprintf("input#%s", id)); sel.Length() > 0 {
+				if v := strings.TrimSpace(selValue(sel, "value")); v != "" {
+					return v
+				}
+			}
+		}
+	}
+	re := regexp.MustCompile(`pwdDefaultEncryptSalt\s*=\s*["']([^"']{8,64})["']`)
+	if m := re.FindStringSubmatch(body); len(m) > 1 {
+		return m[1]
+	}
+	return ""
+}
+
+// submitDynamicCodeResponse posts the user-supplied dynamic/SMS/OTP code on the
+// pending CAS session and resumes SSO traversal.
+func submitDynamicCodeResponse(p *PendingAuthSession, dynamicCode string) (*http.Response, string, *goquery.Document, error) {
+	code := strings.TrimSpace(dynamicCode)
+	if code == "" {
+		return nil, "", nil, errors.New("动态验证码不能为空")
+	}
+	data := url.Values{}
+	for k, vals := range p.Fields {
+		for _, v := range vals {
+			data.Add(k, v)
+		}
+	}
+	data.Set("username", strings.TrimSpace(p.Client.username))
+	field := p.CodeField
+	if field == "" {
+		field = "dynamicCode"
+	}
+	data.Set(field, code)
+	if p.Phone != "" && strings.TrimSpace(data.Get("phone")) == "" {
+		data.Set("phone", p.Phone)
+	}
+	if p.Execution != "" {
+		data.Set("execution", p.Execution)
+	} else if !data.Has("execution") {
+		data.Set("execution", "e1s2")
+	}
+	eventID := p.EventID
+	if eventID == "" {
+		eventID = "submit"
+	}
+	data.Set("_eventId", eventID)
+	if eventID != "doubleSubmit" {
+		data.Set("rememberMe", "true")
+		data.Set("rmShown", "1")
+	}
+
+	action := p.FormAction
+	if action == "" {
+		action = p.PageURL
+	}
+	log.Printf("[CAS 2FA] 提交动态码: action=%s field=%s event=%s\n", action, field, eventID)
+	req, err := http.NewRequest("POST", action, strings.NewReader(data.Encode()))
+	if err != nil {
+		return nil, "", nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://uia.njfu.edu.cn")
+	req.Header.Set("Referer", p.PageURL)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+
+	resp, body, doc, err := p.Client.doReq(req)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return p.Client.completeSSOFrom(resp, body, doc, true)
+}
+
+// submitCaptchaResponse posts the user-supplied captcha code along with the
+// encrypted CAS credentials and resumes SSO traversal.
+func submitCaptchaResponse(p *PendingAuthSession, captchaCode string) (*http.Response, string, *goquery.Document, error) {
+	code := strings.TrimSpace(captchaCode)
+	if code == "" {
+		return nil, "", nil, errors.New("图形验证码不能为空")
+	}
+	data := url.Values{}
+	for k, vals := range p.Fields {
+		for _, v := range vals {
+			data.Add(k, v)
+		}
+	}
+	encPwd, err := encryptCasPassword(p.Client.password, p.Salt)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("encrypt CAS password: %w", err)
+	}
+	applyCasCommonFields(data, p.Salt != "")
+	data.Set("username", strings.TrimSpace(p.Client.username))
+	data.Set("password", encPwd)
+	data.Set("captchaResponse", code)
+	if data.Has("captcha") {
+		data.Set("captcha", code)
+	}
+	action := p.FormAction
+	if action == "" {
+		action = p.PageURL
+	}
+	log.Printf("[CAS Captcha] 提交图形验证码登录: action=%s salt=%v\n", action, p.Salt != "")
+	req, err := http.NewRequest("POST", action, strings.NewReader(data.Encode()))
+	if err != nil {
+		return nil, "", nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://uia.njfu.edu.cn")
+	req.Header.Set("Referer", p.PageURL)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+
+	resp, body, doc, err := p.Client.doReq(req)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return p.Client.completeSSOFrom(resp, body, doc, true)
+}
+
+func applyCasCommonFields(data url.Values, useAES bool) {
+	if useAES {
+		if !data.Has("lt") {
+			data.Set("lt", "")
+		}
+		if !data.Has("dllt") {
+			data.Set("dllt", "userNamePasswordLogin")
+		}
+	} else {
+		data.Set("encrypted", "true")
+		if strings.TrimSpace(data.Get("loginType")) == "" {
+			data.Set("loginType", "1")
+		}
+	}
+	if !data.Has("_eventId") || strings.TrimSpace(data.Get("_eventId")) == "" {
+		data.Set("_eventId", "submit")
+	}
+	data.Set("rememberMe", "true")
+	data.Set("rmShown", "1")
+	if !data.Has("submit") {
+		data.Set("submit", "登 录")
+	}
+}
+
+func parseDocString(htmlStr string) *goquery.Document {
+	doc, _ := goquery.NewDocumentFromReader(bytes.NewReader([]byte(htmlStr)))
+	return doc
+}

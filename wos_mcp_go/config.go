@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 var (
@@ -19,6 +20,7 @@ var (
 	KeyPath     string
 	keyCache    []byte
 	downloadDir string
+	configMu    sync.Mutex
 )
 
 func initPaths() {
@@ -61,6 +63,8 @@ type Config map[string]interface{}
 
 // LoadConfig loads the configuration from ConfigPath
 func LoadConfig() Config {
+	configMu.Lock()
+	defer configMu.Unlock()
 	if _, err := os.Stat(ConfigPath); err != nil {
 		return make(Config)
 	}
@@ -118,6 +122,8 @@ func getStringSlice(cfg Config, key string) []string {
 
 // SaveConfig saves the configuration to ConfigPath
 func SaveConfig(cfg Config) error {
+	configMu.Lock()
+	defer configMu.Unlock()
 
 	pwd := getStr(cfg, "password")
 	if pwd == "" {

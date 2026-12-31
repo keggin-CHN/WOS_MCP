@@ -182,6 +182,37 @@ go build -o wos_mcp_go.exe .
 
 ---
 
+## 🖥️ 原生桌面客户端（v1.2.0）
+
+自 `v1.2.0` 起，本项目提供基于 **Go + Wails v2 (WebView2)** 的单文件 Windows 原生桌面客户端 `WOS_MCP_Client.exe`，无需打开浏览器访问本地网页，关窗即退出进程，同时保留 `--stdio` / `--headless` 无头模式以兼容 Claude Desktop、Cursor、Antigravity 等 MCP 客户端。
+
+- **适配新版统一认证交互流程**：
+  - 账号密码 RSA 加密与旧版 AES-CBC 自动回退
+  - `doubleSubmit` / `smsCode`（及 `dynamicCode` / `otpCode`）双因素短信二次验证弹窗，自动保留 `_eventId=doubleSubmit` 与脱敏手机号提示
+  - 图形验证码（`needCaptcha.html` / `captcha.html`）弹窗内手动输入与刷新
+  - `deviceTrust` 新设备信任弹窗（「设为可信任设备」/「仅登录一次」并持久化 `uia_cookies`）
+  - 禁止在 `uia.njfu.edu.cn` 自动循环提交裸 `execution` 表单，遇到未知后续步骤立即停止并输出脱敏诊断日志
+  - 一键登录 WoS + CNKI 自动共享 `CASTGC`，避免重复二次验证
+- **功能页**：概览仪表盘（真实本地 `activity.json` 统计图表）、统一认证管理、文献库（`download/` 沙盒浏览器与纯 Go 分页预览）、CNKI/WoS 检索下载、实时运行日志、服务设置（含 SSE 端口冲突一键切换空闲端口）。
+- **下载安装包**：前往本仓库 [Releases](https://github.com/keggin-CHN/WOS_MCP/releases) 下载 `WOS_MCP_Client.exe` 或 `WOS_MCP_Client-Windows.zip`。
+
+### 从源码构建桌面客户端
+
+```bash
+cd wos_mcp_go/frontend
+npm ci
+npm run build
+cd ..
+mkdir -p build/windows
+cp ../icon.ico build/windows/icon.ico
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.8
+wails build -clean -platform windows/amd64 -s
+```
+
+> 界面深色仪表盘布局参考自 `dashboard-charts-template`（MIT License, Copyright © 2026 AnxForever）。
+
+---
+
 ## 📄 开源许可
 
 本项目遵循 MIT 开源许可证。

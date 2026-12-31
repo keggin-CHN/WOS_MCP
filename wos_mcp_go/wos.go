@@ -46,17 +46,29 @@ func ensureWosSession() (string, map[string]string, error) {
 	client := NewWosLoginClient(username, password)
 	newSid, newCookies, err := client.Login()
 	if err != nil {
+		var chErr *AuthChallengeError
+		if errors.As(err, &chErr) && chErr.Pending != nil {
+			setPendingAuth(chErr.Pending)
+		}
 		log.Printf("[WOS Error] Login failed: %v\n", err)
 		return "", nil, err
 	}
 
-	cfg["wos_sid"] = newSid
-	cfg["wos_cookies"] = newCookies
-	SetCredentials(cfg, username, password)
-	SaveConfig(cfg)
+	persistWosSession(username, password, newSid, newCookies)
 	log.Printf("[WOS] Session successfully refreshed and saved. SID: %s\n", newSid)
 
 	return newSid, newCookies, nil
+}
+
+func persistWosSession(username, password, sid string, cookies map[string]string) {
+	cfg := LoadConfig()
+	cfg["wos_sid"] = sid
+	cfg["wos_cookies"] = cookies
+	cfg["wos_last_auth"] = time.Now().Format("2006-01-02 15:04:05")
+	if username != "" && password != "" {
+		SetCredentials(cfg, username, password)
+	}
+	_ = SaveConfig(cfg)
 }
 
 func verifyWosSession(sid string, cookies map[string]string) bool {

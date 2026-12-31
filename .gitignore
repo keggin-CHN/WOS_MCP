@@ -2,6 +2,7 @@
 config.json
 config.key
 session_cache.json
+activity.json
 
 # Builds & Binaries
 dist/

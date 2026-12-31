@@ -340,13 +340,16 @@ func searchCnkiHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.C
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
+	startedAt := time.Now()
 	client := NewCnkiClient()
 	results, err := client.Search(query, searchType, limit)
 	if err != nil {
+		RecordActivity("search", "cnki", "MCP CNKI 检索失败", query, time.Since(startedAt).Milliseconds(), "error")
 		return mcp.NewToolResultText(fmt.Sprintf("Search failed: %v", err)), nil
 	}
 
 	if len(results) == 0 {
+		RecordActivity("search", "cnki", "MCP CNKI 检索: "+query, "0 条结果", time.Since(startedAt).Milliseconds(), "ok")
 		return mcp.NewToolResultText("No results found."), nil
 	}
 
@@ -366,6 +369,7 @@ func searchCnkiHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.C
 		fmt.Fprintf(&out, "    URL: %s\n\n", r.URL)
 		next = append(next, ToolCall{"download_cnki_paper", map[string]any{"url": r.URL, "title": r.Title}})
 	}
+	RecordActivity("search", "cnki", "MCP CNKI 检索: "+query, fmt.Sprintf("返回 %d 条", len(results)), time.Since(startedAt).Milliseconds(), "ok")
 	return metadataResult(out.String(), next...), nil
 }
 
@@ -462,11 +466,15 @@ func downloadCnkiPaperHandler(ctx context.Context, request mcp.CallToolRequest) 
 	}
 
 	// Download the paper
+	startedAt := time.Now()
 	relPath, absPath, actualFilename, sizeBytes, err := client.DownloadPaper(ctx, urlStr, subfolder, paperTitle)
 	if err != nil {
 		log.Printf("[MCP Error] download_cnki_paper failed: %v\n", err)
+		RecordActivity("download", "cnki", "MCP CNKI 下载失败: "+paperTitle, err.Error(), time.Since(startedAt).Milliseconds(), "error")
 		return mcp.NewToolResultError(fmt.Sprintf("知网文献下载失败: %v\n\n文献 URL: %s", err, urlStr)), nil
 	}
+	RecordActivity("download", "cnki", "MCP 下载: "+actualFilename, FormatFileSize(sizeBytes), time.Since(startedAt).Milliseconds(), "ok")
+	emitDesktopEvent("app:status", nil)
 
 	return downloadedPaperResult(ctx, DownloadedPaper{
 		FilePath: absPath, RelativePath: relPath, Filename: actualFilename,

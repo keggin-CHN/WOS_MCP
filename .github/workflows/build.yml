@@ -1,11 +1,15 @@
-name: Build EXE
+name: Build & Release Native Client
 
 on:
   push:
     branches: [ "main" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -20,6 +24,19 @@ jobs:
         go-version-file: wos_mcp_go/go.mod
         cache-dependency-path: wos_mcp_go/go.sum
 
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+        cache: "npm"
+        cache-dependency-path: wos_mcp_go/frontend/package-lock.json
+
+    - name: Install & Build Frontend UI
+      working-directory: wos_mcp_go/frontend
+      run: |
+        npm ci
+        npm run build
+
     - name: Test Go Application
       working-directory: wos_mcp_go
       run: go test ./...
@@ -28,18 +45,40 @@ jobs:
       working-directory: wos_mcp_go
       run: go vet ./...
 
-    - name: Build Go Application
-      run: |
-        mkdir dist
-        cd wos_mcp_go
-        go build -o ..\dist\wos_mcp.exe
+    - name: Install Wails CLI
+      run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.8
 
-    - name: Prepare Release Folder
+    - name: Build Native Desktop EXE
+      shell: pwsh
       run: |
-        copy wos_mcp_go\config.example.json dist\config.json
+        New-Item -ItemType Directory -Force -Path "wos_mcp_go\build\windows" | Out-Null
+        Copy-Item -Force "icon.ico" "wos_mcp_go\build\windows\icon.ico"
+        Push-Location wos_mcp_go
+        wails build -clean -platform windows/amd64 -s
+        Pop-Location
+
+    - name: Prepare Release Assets
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force -Path "release\pkg" | Out-Null
+        Copy-Item "wos_mcp_go\build\bin\WOS_MCP_Client.exe" "release\WOS_MCP_Client.exe"
+        Copy-Item "wos_mcp_go\build\bin\WOS_MCP_Client.exe" "release\pkg\WOS_MCP_Client.exe"
+        Copy-Item "wos_mcp_go\config.example.json" "release\pkg\config.example.json"
+        Compress-Archive -Path "release\pkg\*" -DestinationPath "release\WOS_MCP_Client-Windows.zip" -Force
 
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: WOS_MCP-Windows
-        path: dist/
+        name: WOS_MCP_Client-Windows
+        path: |
+          release/WOS_MCP_Client.exe
+          release/WOS_MCP_Client-Windows.zip
+
+    - name: Publish GitHub Release
+      if: startsWith(github.ref, 'refs/tags/v')
+      uses: softprops/action-gh-release@v2
+      with:
+        generate_release_notes: true
+        files: |
+          release/WOS_MCP_Client.exe
+          release/WOS_MCP_Client-Windows.zip

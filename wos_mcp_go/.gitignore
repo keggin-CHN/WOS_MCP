@@ -8,3 +8,9 @@ download/
 downloads/
 *.har
 *.exe~
+activity.json
+frontend/node_modules/
+build/bin/
+build/windows/wails.exe.manifest
+build/windows/info.json
+
