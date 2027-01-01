@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -21,7 +23,7 @@ import (
 const (
 	appName       = "njfu wos"
 	mcpServerName = "njfu-wos"
-	appVersion    = "1.3.2"
+	appVersion    = "1.3.3"
 	maxRPCBodyLen = 4 << 20 // 4 MiB
 )
 
@@ -144,6 +146,40 @@ func isLoopbackRemote(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func configuredAPIToken() string {
+	if tok := strings.TrimSpace(os.Getenv("WOS_API_TOKEN")); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(getStr(LoadConfig(), "api_token"))
+}
+
+func isLoopbackOrigin(origin string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	host := strings.Trim(strings.ToLower(u.Hostname()), "[]")
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func isAuthorizedRequest(r *http.Request, expectedToken string) bool {
+	if expectedToken == "" {
+		return true
+	}
+	provided := ""
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		provided = strings.TrimSpace(auth[7:])
+	}
+	if provided == "" {
+		provided = strings.TrimSpace(r.Header.Get("X-API-Key"))
+	}
+	if provided == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expectedToken)) == 1
+}
+
 func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPublic bool) (http.Handler, *server.SSEServer, *server.StreamableHTTPServer) {
 	sseSrv := server.NewSSEServer(
 		mcpSrv,
@@ -151,30 +187,47 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 		server.WithMessageEndpoint("/message"),
 		server.WithKeepAlive(true),
 		server.WithKeepAliveInterval(25*time.Second),
-		server.WithSSECORS(server.WithCORSAllowedOrigins("*")),
 	)
 	streamSrv := server.NewStreamableHTTPServer(
 		mcpSrv,
 		server.WithEndpointPath("/mcp"),
 		server.WithHeartbeatInterval(25*time.Second),
-		server.WithStreamableHTTPCORS(server.WithCORSAllowedOrigins("*")),
 	)
 
-	guard := func(next http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
+	guardHandler := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !listenPublic && isLoopbackRemote(r.RemoteAddr) && !isLocalRequestHost(r.Host) {
 				http.Error(w, "forbidden host", http.StatusForbidden)
 				return
 			}
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, Last-Event-ID")
+			origin := strings.TrimSpace(r.Header.Get("Origin"))
+			if origin != "" {
+				if !isLoopbackOrigin(origin) {
+					http.Error(w, "forbidden origin", http.StatusForbidden)
+					return
+				}
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, Mcp-Session-Id, Last-Event-ID")
+			}
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
-			next(w, r)
-		}
+			if r.URL.Path != "/health" {
+				if tok := configuredAPIToken(); !isAuthorizedRequest(r, tok) {
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, `{"error":"unauthorized: valid Bearer token or X-API-Key required"}`)
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	guard := func(next http.HandlerFunc) http.HandlerFunc {
+		return guardHandler(next).ServeHTTP
 	}
 
 	writeJSON := func(w http.ResponseWriter, status int, payload any) {
@@ -188,11 +241,11 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 	mux := http.NewServeMux()
 
 	// 1. MCP Streamable HTTP (2025-03-26+ recommended)
-	mux.Handle("/mcp", streamSrv)
+	mux.Handle("/mcp", guardHandler(streamSrv))
 
 	// 2. Legacy MCP HTTP+SSE (2024-11-05)
-	mux.Handle("/sse", sseSrv.SSEHandler())
-	mux.Handle("/message", sseSrv.MessageHandler())
+	mux.Handle("/sse", guardHandler(sseSrv.SSEHandler()))
+	mux.Handle("/message", guardHandler(sseSrv.MessageHandler()))
 
 	// 3. Direct stateless JSON-RPC 2.0 over HTTP POST
 	mux.HandleFunc("/jsonrpc", guard(func(w http.ResponseWriter, r *http.Request) {
@@ -405,6 +458,9 @@ func (m *MultiProtocolServer) StartWithAddr(overrideAddr string, overridePublic 
 	base := "http://" + displayAddrFromListen(addr)
 	log.Printf("[Server] %s v%s listening on %s (MCP: %s/mcp | SSE: %s/sse | JSON-RPC: %s/jsonrpc | REST: %s/api/info)\n",
 		appName, appVersion, addr, base, base, base, base)
+	if listenPublic && configuredAPIToken() == "" {
+		log.Println("[Security Warning] listen_public=true 但未设置 api_token 或 WOS_API_TOKEN，请勿在不可信网络暴露端口。")
+	}
 
 	go func() {
 		err := srv.Serve(ln)

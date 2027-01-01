@@ -90,4 +90,52 @@ func TestMultiProtocolEndpoints(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "njfu-wos") {
 		t.Fatalf("/mcp initialize unexpected response: code=%d body=%q", rec.Code, rec.Body.String())
 	}
+
+	// 7. Security guards: Host rebinding, cross-origin Origin, loopback Origin, and API token
+	req = httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.RemoteAddr = "127.0.0.1:43210"
+	req.Host = "evil.example"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("/mcp must block non-local Host from loopback, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/jsonrpc", bytes.NewBufferString(rpcBody))
+	req.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin request must be rejected, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:3000")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "http://127.0.0.1:3000" {
+		t.Fatalf("loopback Origin should echo ACAO, got code=%d acao=%q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	t.Setenv("WOS_API_TOKEN", "test-secret-token")
+	req = httptest.NewRequest(http.MethodPost, "/jsonrpc", bytes.NewBufferString(rpcBody))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when WOS_API_TOKEN is set without header, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/jsonrpc", bytes.NewBufferString(rpcBody))
+	req.Header.Set("Authorization", "Bearer test-secret-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid Bearer token, got %d", rec.Code)
+	}
+	// /health remains accessible without token.
+	req = httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected /health 200 without token, got %d", rec.Code)
+	}
 }

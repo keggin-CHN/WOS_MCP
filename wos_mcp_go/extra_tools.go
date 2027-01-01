@@ -33,23 +33,30 @@ func exportWosPapersHandler(ctx context.Context, request mcp.CallToolRequest) (*
 		return mcp.NewToolResultError("invalid arguments"), nil
 	}
 	query, _ := args["query"].(string)
-	limitF, ok := args["limit"].(float64)
-	limit := 50
-	if ok {
-		limit = int(limitF)
+	sanitizedQuery, err := sanitizeQuery(query)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	limit, err := integerArg(args, "limit", 50, 1, 100)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	yearRange, _ := args["year_range"].(string)
+	yearRange = strings.TrimSpace(yearRange)
+	if yearRange != "" && !yearRangeRe.MatchString(yearRange) {
+		return mcp.NewToolResultError("invalid year_range format (use YYYY or YYYY-YYYY)"), nil
+	}
 	docType, _ := args["doc_type"].(string)
+	docType = strings.TrimSpace(docType)
+	if docType != "" && !docTypeRe.MatchString(docType) {
+		return mcp.NewToolResultError("invalid doc_type format"), nil
+	}
 	format, _ := args["format"].(string)
 	if format == "" {
 		format = "bibtex"
 	}
 
-	if limit > 100 {
-		limit = 100
-	}
-
-	log.Printf("[MCP] export_wos_papers called: query=%q, limit=%d, format=%s\n", query, limit, format)
+	log.Printf("[MCP] export_wos_papers called: query=%q, limit=%d, format=%s\n", sanitizedQuery, limit, format)
 
 	sid, cookies, err := ensureWosSession()
 	if err != nil {
@@ -57,7 +64,7 @@ func exportWosPapersHandler(ctx context.Context, request mcp.CallToolRequest) (*
 		return mcp.NewToolResultText(fmt.Sprintf("Error ensuring session: %v", err)), nil
 	}
 
-	rowText := fmt.Sprintf("TS=(%s)", query)
+	rowText := fmt.Sprintf("TS=(%s)", sanitizedQuery)
 	if yearRange != "" {
 		rowText += fmt.Sprintf(" AND PY=(%s)", yearRange)
 	}
@@ -80,7 +87,7 @@ func exportWosPapersHandler(ctx context.Context, request mcp.CallToolRequest) (*
 			"display": map[string]interface{}{
 				"key": "nlp",
 				"params": map[string]interface{}{
-					"input":      query,
+					"input":      sanitizedQuery,
 					"query_type": "Single-Term Concept",
 				},
 			},
@@ -107,9 +114,7 @@ func exportWosPapersHandler(ctx context.Context, request mcp.CallToolRequest) (*
 	req.Header.Set("Origin", "https://www.webofscience.com")
 	req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
 	req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
-	for k, v := range cookies {
-		req.AddCookie(&http.Cookie{Name: k, Value: v})
-	}
+	addWosCookies(req, cookies)
 
 	httpClient := &http.Client{Timeout: 20 * time.Second, Transport: newUTLSTransport()}
 	respWos, err := httpClient.Do(req)
@@ -117,7 +122,7 @@ func exportWosPapersHandler(ctx context.Context, request mcp.CallToolRequest) (*
 		return mcp.NewToolResultText(fmt.Sprintf("Error from Web of Science: %v", err)), nil
 	}
 	defer respWos.Body.Close()
-	bodyBytes, _ := io.ReadAll(respWos.Body)
+	bodyBytes, _ := io.ReadAll(io.LimitReader(respWos.Body, 16<<20))
 
 	respStr := string(bodyBytes)
 	if len(respStr) > 8000 {
@@ -136,6 +141,9 @@ func getCnkiPaperDetailHandler(ctx context.Context, request mcp.CallToolRequest)
 	titleArg, _ := args["title"].(string)
 	if strings.TrimSpace(urlStr) == "" && strings.TrimSpace(titleArg) == "" {
 		return mcp.NewToolResultError("请提供 url 或 title"), nil
+	}
+	if strings.TrimSpace(titleArg) == "" && strings.TrimSpace(urlStr) != "" && !isCNKIURL(urlStr) {
+		return mcp.NewToolResultError("url 必须是知网 HTTP(S) 文献详情页链接"), nil
 	}
 
 	client := NewCnkiClient()

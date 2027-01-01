@@ -123,6 +123,9 @@ func ListSandboxFiles(subfolder string) ([]SandboxFileInfo, error) {
 	results := []SandboxFileInfo{}
 	err = filepath.Walk(target, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
+			if os.IsPermission(walkErr) {
+				return nil
+			}
 			return walkErr
 		}
 		if path == target || info.Mode()&os.ModeSymlink != 0 {

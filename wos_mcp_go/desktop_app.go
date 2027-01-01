@@ -696,6 +696,11 @@ func (a *DesktopApp) OpenPaperFile(relPath string) ActionResult {
 	if err != nil {
 		return ActionResult{OK: false, Message: err.Error()}
 	}
+	switch strings.ToLower(filepath.Ext(abs)) {
+	case ".pdf", ".txt", ".md", ".json", ".csv", ".bib", ".ris", ".caj":
+	default:
+		return ActionResult{OK: false, Message: "出于安全限制，仅允许用系统程序打开文档类文件（pdf/txt/md/json/csv/bib/ris/caj）"}
+	}
 	if err := openWithOS(abs); err != nil {
 		return ActionResult{OK: false, Message: "打开文件失败: " + err.Error()}
 	}

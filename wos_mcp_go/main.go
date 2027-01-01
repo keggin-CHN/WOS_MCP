@@ -444,9 +444,7 @@ func getWosPaperDetailsHandler(ctx context.Context, request mcp.CallToolRequest)
 	req.Header.Set("Referer", "https://www.webofscience.com/wos/woscc/summary")
 	req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
 	req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
-	for k, v := range cookies {
-		req.AddCookie(&http.Cookie{Name: k, Value: v})
-	}
+	addWosCookies(req, cookies)
 
 	client := &http.Client{Timeout: 15 * time.Second, Transport: newUTLSTransport()}
 	resp, err := client.Do(req)
@@ -455,7 +453,7 @@ func getWosPaperDetailsHandler(ctx context.Context, request mcp.CallToolRequest)
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	parsedData, _ := parseWosResponse(body)
 
 	var recordsData map[string]interface{}

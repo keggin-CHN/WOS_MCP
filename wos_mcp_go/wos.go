@@ -49,6 +49,8 @@ func sortWosRecordKeys(pl map[string]interface{}) []string {
 	return keys
 }
 
+var wosSessionLock sync.Mutex
+
 func searchWosPage(ctx context.Context, query string, page, pageSize int) (WosSearchPage, error) {
 	if page <= 0 {
 		page = 1
@@ -106,9 +108,7 @@ func searchWosPage(ctx context.Context, query string, page, pageSize int) (WosSe
 	req.Header.Set("Referer", "https://www.webofscience.com/wos/alldb/smart-search")
 	req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
 	req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
-	for k, v := range cookies {
-		req.AddCookie(&http.Cookie{Name: k, Value: v})
-	}
+	addWosCookies(req, cookies)
 
 	client := &http.Client{Timeout: 20 * time.Second, Transport: newUTLSTransport()}
 	resp, err := client.Do(req)
@@ -224,7 +224,24 @@ func searchWosPage(ctx context.Context, query string, page, pageSize int) (WosSe
 	}, nil
 }
 
-var wosSessionLock sync.Mutex
+var wosDisallowedSchoolCookies = map[string]bool{
+	"casvfy":                   true,
+	"CASTGC":                   true,
+	"CAS_DEVICE":               true,
+	"sudy_doubleLogin":         true,
+	"shib_idp_session_ss":      true,
+	"shib_idp_persistent_ss":   true,
+	"__Host-shib_idp_session":  true,
+}
+
+func addWosCookies(req *http.Request, cookies map[string]string) {
+	for k, v := range cookies {
+		if wosDisallowedSchoolCookies[k] || k == "" || v == "" {
+			continue
+		}
+		req.AddCookie(&http.Cookie{Name: k, Value: v})
+	}
+}
 
 func ensureWosSession() (string, map[string]string, error) {
 	wosSessionLock.Lock()
@@ -266,7 +283,7 @@ func ensureWosSession() (string, map[string]string, error) {
 	}
 
 	persistWosSession(username, password, newSid, newCookies)
-	log.Printf("[WOS] Session successfully refreshed and saved. SID: %s\n", newSid)
+	log.Printf("[WOS] Session successfully refreshed and saved. SID: %s\n", maskSecret(newSid))
 
 	return newSid, newCookies, nil
 }
@@ -308,9 +325,7 @@ func verifyWosSession(sid string, cookies map[string]string) bool {
 	req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
 	req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
 
-	for k, v := range cookies {
-		req.AddCookie(&http.Cookie{Name: k, Value: v})
-	}
+	addWosCookies(req, cookies)
 
 	client := &http.Client{Timeout: 15 * time.Second, Transport: newUTLSTransport()}
 	resp, err := client.Do(req)
@@ -325,7 +340,7 @@ func verifyWosSession(sid string, cookies map[string]string) bool {
 		return false
 	}
 
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if strings.Contains(string(body), "Server.sessionExpired") {
 		log.Println("[WOS Verify] 服务端返回 Server.sessionExpired")
 		return false

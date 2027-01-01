@@ -144,9 +144,16 @@ func normalizeCnkiPageSize(n int) int {
 	return 50
 }
 
+type cnkiTurnPageEntry struct {
+	token     string
+	updatedAt time.Time
+}
+
 // CnkiClient handles CNKI session management and search.
 type CnkiClient struct {
-	session *http.Client
+	session   *http.Client
+	turnMu    sync.Mutex
+	turnPages map[string]cnkiTurnPageEntry
 }
 
 // NewCnkiClient creates a new CnkiClient with a default HTTP client.
@@ -362,13 +369,7 @@ func reloginFresh() (*CnkiClient, error) {
 	if time.Since(lastReloginAt) < 10*time.Second {
 		if cookieMap, ok := cfg["cnki_cookies"].(map[string]interface{}); ok && len(cookieMap) > 0 {
 			fresh := NewCnkiClient()
-			var cookies []*http.Cookie
-			for k, v := range cookieMap {
-				if vs, ok2 := v.(string); ok2 {
-					cookies = append(cookies, &http.Cookie{Name: k, Value: vs})
-				}
-			}
-			fresh.session.Jar.SetCookies(u, cookies)
+			fresh.injectCookiesFromMap(cookieMap)
 			log.Println("CNKI relogin: reusing cookies from recent fresh login")
 			return fresh, nil
 		}
@@ -404,8 +405,11 @@ func reloginFresh() (*CnkiClient, error) {
 	cookieMap := fresh.exportCookiesToMap()
 	fresh.injectCookiesFromMap(cookieMap)
 	cfg["cnki_cookies"] = cookieMap
+	cfg["cnki_last_auth"] = time.Now().Format("2006-01-02 15:04:05")
 	SetCredentials(cfg, username, password)
-	SaveConfig(cfg)
+	if err := SaveConfig(cfg); err != nil {
+		log.Printf("CNKI relogin: failed to save config: %v\n", err)
+	}
 	lastReloginAt = time.Now()
 	log.Println("CNKI relogin complete (fresh LID issued and injected across domains)")
 	return fresh, nil
@@ -432,7 +436,7 @@ func (c *CnkiClient) login(username string, password string) error {
 	if err != nil {
 		return fmt.Errorf("CNKI SSO trigger failed: %w", err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	resp.Body.Close()
 
 	finalURL := resp.Request.URL.String()
@@ -445,7 +449,7 @@ func (c *CnkiClient) login(username string, password string) error {
 		if err != nil {
 			return fmt.Errorf("CNKI CARSI IdP selection failed: %w", err)
 		}
-		body, _ = io.ReadAll(resp.Body)
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		resp.Body.Close()
 		finalURL = resp.Request.URL.String()
 	}
@@ -511,6 +515,18 @@ func (c *CnkiClient) finishLoginAfterSSOWithTracker(resp *http.Response, finalDo
 // normally performed by the browser-side login JavaScript. The return URL and
 // RelayState are generated per request, so they must be taken from the DS URL
 // rather than reconstructed from constants.
+func isAllowedCARSIReturnURL(raw string) bool {
+	if isCNKIURL(raw) {
+		return true
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "carsi.edu.cn" || strings.HasSuffix(h, ".carsi.edu.cn") || h == "idp-lib.njfu.edu.cn"
+}
+
 func selectCnkiIdentityProvider(client *http.Client, discoveryURL, entityID string) (*http.Response, error) {
 	dsURL, err := url.Parse(discoveryURL)
 	if err != nil {
@@ -519,6 +535,9 @@ func selectCnkiIdentityProvider(client *http.Client, discoveryURL, entityID stri
 	returnURL := dsURL.Query().Get("return")
 	if returnURL == "" {
 		return nil, fmt.Errorf("discovery URL has no return parameter")
+	}
+	if !isAllowedCARSIReturnURL(returnURL) {
+		return nil, fmt.Errorf("disallowed CARSI discovery return URL")
 	}
 	returnParsed, err := url.Parse(returnURL)
 	if err != nil {
@@ -722,7 +741,9 @@ func runClickWordSolver(imgBytes []byte, wordList []string) ([][2]int, error) {
 		}
 	}
 	args := append([]string{solverPath, imgPath}, wordList...)
-	cmd := exec.Command(pyCmd, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, pyCmd, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("clickword solver failed: %v\n%s", err, string(out))
@@ -904,6 +925,73 @@ func (c *CnkiClient) Search(query, searchType string, limit int) ([]CnkiResult, 
 	return all, nil
 }
 
+func extractCnkiTurnPageToken(doc *goquery.Document) string {
+	if doc == nil {
+		return ""
+	}
+	if v, ok := doc.Find("input#hidTurnPage, input[name='hidTurnPage']").First().Attr("value"); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func isCnkiVeriCodeHTML(htmlStr string) bool {
+	return strings.Contains(htmlStr, `name="vericodeForm"`) ||
+		strings.Contains(htmlStr, `/kns8s/brief/verifycode`)
+}
+
+func (c *CnkiClient) cacheTurnPageToken(key, token string) {
+	if key == "" || token == "" {
+		return
+	}
+	c.turnMu.Lock()
+	if c.turnPages == nil {
+		c.turnPages = make(map[string]cnkiTurnPageEntry)
+	}
+	c.turnPages[key] = cnkiTurnPageEntry{token: token, updatedAt: time.Now()}
+	// Keep cache bounded.
+	if len(c.turnPages) > 64 {
+		cutoff := time.Now().Add(-15 * time.Minute)
+		for k, v := range c.turnPages {
+			if v.updatedAt.Before(cutoff) {
+				delete(c.turnPages, k)
+			}
+		}
+	}
+	c.turnMu.Unlock()
+}
+
+func (c *CnkiClient) getTurnPageToken(key string) string {
+	c.turnMu.Lock()
+	defer c.turnMu.Unlock()
+	if c.turnPages == nil {
+		return ""
+	}
+	entry, ok := c.turnPages[key]
+	if !ok || time.Since(entry.updatedAt) > 10*time.Minute {
+		return ""
+	}
+	return entry.token
+}
+
+func (c *CnkiClient) clearTurnPageToken(key string) {
+	c.turnMu.Lock()
+	if c.turnPages != nil {
+		delete(c.turnPages, key)
+	}
+	c.turnMu.Unlock()
+}
+
+func buildCnkiGridPayload(encodedQJ string, page, reqPageSize int, turnPage string) string {
+	sf := url.QueryEscape("资源范围：总库")
+	if page > 1 && turnPage != "" {
+		return fmt.Sprintf("boolSearch=false&QueryJson=%s&pageNum=%d&curpage=%d&CurPage=%d&pageSize=%d&RecordsCntPerPage=%d&sortField=&sortType=&dstyle=listmode&productStr=&aside=&searchFrom=%s&subject=&language=&uniplatform=&turnpage=%s",
+			encodedQJ, page, page, page, reqPageSize, reqPageSize, sf, url.QueryEscape(turnPage))
+	}
+	return fmt.Sprintf("boolSearch=true&QueryJson=%s&pageNum=%d&pageSize=%d&sortField=&sortType=&dstyle=listmode&productStr=&aside=&searchFrom=%s&subject=&language=&uniplatform=&CurPage=%d",
+		encodedQJ, page, reqPageSize, sf, page)
+}
+
 // SearchPage executes one paginated CNKI search request and parses total hit count.
 func (c *CnkiClient) SearchPage(query, searchType string, page, pageSize int) (CnkiSearchPage, error) {
 	if page <= 0 {
@@ -917,13 +1005,48 @@ func (c *CnkiClient) SearchPage(query, searchType string, page, pageSize int) (C
 		return CnkiSearchPage{}, err
 	}
 
-	// Serialize search POSTs process-wide (burst control).
-	throttleCnkiSearch()
-
 	stCode, ok := cnkiSearchTypeMap[searchType]
 	if !ok {
 		stCode = searchType
 	}
+	turnKey := stCode + "|" + query + "|" + strconv.Itoa(reqPageSize)
+
+	turnToken := ""
+	if page > 1 {
+		turnToken = c.getTurnPageToken(turnKey)
+		if turnToken == "" {
+			// CNKI kns8s requires boolSearch=false + hidTurnPage token from page 1
+			// when requesting page 2+; otherwise it returns an inline vericodeForm.
+			p1, err := c.searchPageOnce(query, stCode, 1, pageSize, reqPageSize, "", turnKey)
+			if err != nil {
+				return CnkiSearchPage{}, err
+			}
+			if p1.Total == 0 && len(p1.Results) == 0 {
+				return CnkiSearchPage{Page: page, PageSize: reqPageSize}, nil
+			}
+			turnToken = c.getTurnPageToken(turnKey)
+			if turnToken == "" {
+				return CnkiSearchPage{}, fmt.Errorf("知网第 1 页未返回翻页令牌（hidTurnPage），无法安全翻至第 %d 页", page)
+			}
+		}
+	}
+
+	res, err := c.searchPageOnce(query, stCode, page, pageSize, reqPageSize, turnToken, turnKey)
+	if err != nil && page > 1 && turnToken != "" && strings.Contains(err.Error(), "翻页令牌可能已失效") {
+		// Cached hidTurnPage may have expired; refresh once via page 1 and retry.
+		c.clearTurnPageToken(turnKey)
+		if _, p1Err := c.searchPageOnce(query, stCode, 1, pageSize, reqPageSize, "", turnKey); p1Err == nil {
+			if fresh := c.getTurnPageToken(turnKey); fresh != "" {
+				return c.searchPageOnce(query, stCode, page, pageSize, reqPageSize, fresh, turnKey)
+			}
+		}
+	}
+	return res, err
+}
+
+func (c *CnkiClient) searchPageOnce(query, stCode string, page, pageSize, reqPageSize int, turnPage, turnKey string) (CnkiSearchPage, error) {
+	// Serialize search POSTs process-wide (burst control).
+	throttleCnkiSearch()
 
 	queryJSON := map[string]interface{}{
 		"Platform": "",
@@ -959,9 +1082,7 @@ func (c *CnkiClient) SearchPage(query, searchType string, page, pageSize int) (C
 	}
 	qjBytes, _ := json.Marshal(queryJSON)
 	encodedQJ := url.QueryEscape(string(qjBytes))
-
-	payload := fmt.Sprintf("boolSearch=true&QueryJson=%s&pageNum=%d&pageSize=%d&sortField=&sortType=&dstyle=listmode&productStr=&aside=&searchFrom=%s&subject=&language=&uniplatform=&CurPage=%d",
-		encodedQJ, page, reqPageSize, url.QueryEscape("资源范围：总库"), page)
+	payload := buildCnkiGridPayload(encodedQJ, page, reqPageSize, turnPage)
 
 	var body []byte
 	var err error
@@ -987,7 +1108,7 @@ func (c *CnkiClient) SearchPage(query, searchType string, page, pageSize int) (C
 			return CnkiSearchPage{}, err
 		}
 
-		body, _ = io.ReadAll(resp.Body)
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		resp.Body.Close()
 
 		finalURL := resp.Request.URL.String()
@@ -1037,12 +1158,7 @@ func (c *CnkiClient) SearchPage(query, searchType string, page, pageSize int) (C
 						lastCaptchaSolveTime = time.Now()
 
 						cfg := LoadConfig()
-						u, _ := url.Parse("https://kns.cnki.net")
-						cookieMap := make(map[string]interface{})
-						for _, ck := range c.session.Jar.Cookies(u) {
-							cookieMap[ck.Name] = ck.Value
-						}
-						cfg["cnki_cookies"] = cookieMap
+						cfg["cnki_cookies"] = c.exportCookiesToMap()
 						SaveConfig(cfg)
 					} else {
 						log.Println("CAPTCHA bypass failed after all attempts")
@@ -1080,12 +1196,7 @@ func (c *CnkiClient) SearchPage(query, searchType string, page, pageSize int) (C
 					if solved {
 						lastCaptchaSolveTime = time.Now()
 						cfg := LoadConfig()
-						u, _ := url.Parse("https://kns.cnki.net")
-						cookieMap := make(map[string]interface{})
-						for _, ck := range c.session.Jar.Cookies(u) {
-							cookieMap[ck.Name] = ck.Value
-						}
-						cfg["cnki_cookies"] = cookieMap
+						cfg["cnki_cookies"] = c.exportCookiesToMap()
 						SaveConfig(cfg)
 					} else {
 						log.Println("clickWord CAPTCHA bypass failed after all attempts")
@@ -1110,9 +1221,28 @@ func (c *CnkiClient) SearchPage(query, searchType string, page, pageSize int) (C
 		return CnkiSearchPage{}, fmt.Errorf("empty response body")
 	}
 
+	bodyStr := string(body)
+	if isCnkiVeriCodeHTML(bodyStr) {
+		log.Printf("[CNKI Search] 翻页/检索触发验证码页面 (query=%q, type=%s, page=%d, len=%d)\n", query, stCode, page, len(body))
+		return CnkiSearchPage{}, fmt.Errorf("知网返回了翻页图形验证码（vericodeForm），请重试或返回第 1 页重新检索")
+	}
+
 	doc, _ := goquery.NewDocumentFromReader(bytes.NewReader(body))
+	if tok := extractCnkiTurnPageToken(doc); tok != "" {
+		c.cacheTurnPageToken(turnKey, tok)
+	}
 	total := parseCnkiTotal(doc)
 	rows := doc.Find("table.result-table-list tbody tr")
+	if rows.Length() == 0 {
+		if noMsg := strings.TrimSpace(doc.Find("p.no-content").First().Text()); noMsg != "" {
+			log.Printf("[CNKI Search] 未返回结果表格 (query=%q, type=%s, page=%d, len=%d, msg=%q)\n", query, stCode, page, len(body), noMsg)
+			if page > 1 {
+				return CnkiSearchPage{}, fmt.Errorf("知网翻页令牌可能已失效（%s）", noMsg)
+			}
+		} else if !strings.Contains(bodyStr, "result-table-list") {
+			log.Printf("[CNKI Search] 响应缺少结果表格 (query=%q, type=%s, page=%d, HTTP=%d, len=%d)\n", query, stCode, page, resp.StatusCode, len(body))
+		}
+	}
 
 	var results []CnkiResult
 	rows.Each(func(i int, s *goquery.Selection) {
@@ -1225,6 +1355,9 @@ func (c *CnkiClient) GetArticleDetail(title string) (*CnkiResult, error) {
 
 // FetchDetailPageHTML retrieves the HTML of a CNKI article abstract page, handling captcha if encountered.
 func (c *CnkiClient) FetchDetailPageHTML(urlStr string) (string, error) {
+	if !isCNKIURL(urlStr) {
+		return "", fmt.Errorf("refusing to fetch non-CNKI URL")
+	}
 	if err := c.ensureSession(); err != nil {
 		return "", err
 	}
@@ -1248,7 +1381,7 @@ func (c *CnkiClient) FetchDetailPageHTML(urlStr string) (string, error) {
 		if err != nil {
 			return
 		}
-		body, _ = io.ReadAll(resp.Body)
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		resp.Body.Close()
 		finalURL = resp.Request.URL.String()
 	})
@@ -1381,7 +1514,10 @@ func ExtractDownloadLinks(htmlContent string) (pdfLink string, cajLink string, a
 			return "https:" + raw
 		}
 		if strings.HasPrefix(raw, "/") {
-			return "https://bar.cnki.net" + raw
+			if strings.HasPrefix(strings.ToLower(raw), "/bar/") || strings.HasPrefix(strings.ToLower(raw), "/download") {
+				return "https://bar.cnki.net" + raw
+			}
+			return "https://kns.cnki.net" + raw
 		}
 		return raw
 	}
@@ -1464,6 +1600,30 @@ func sanitizeFilename(name string) string {
 	return name
 }
 
+func sanitizeCookieHeaderValue(v string) string {
+	var b strings.Builder
+	b.Grow(len(v))
+	for i := 0; i < len(v); i++ {
+		ch := v[i]
+		if ch <= 0x1f || ch == 0x7f || ch == ';' {
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func redactURLForLog(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	if u.RawQuery != "" {
+		return u.Scheme + "://" + u.Host + u.Path + "?<redacted>"
+	}
+	return u.Scheme + "://" + u.Host + u.Path
+}
+
 func (c *CnkiClient) buildDownloadCookieHeader() string {
 	cfg := LoadConfig()
 	cookieMap, _ := cfg["cnki_cookies"].(map[string]interface{})
@@ -1492,10 +1652,12 @@ func (c *CnkiClient) buildDownloadCookieHeader() string {
 	}
 
 	expireDate := time.Now().Add(30 * 24 * time.Hour).Format("2006-01-02 15:04:05")
-	linID := fmt.Sprintf("LinID=%s&ot=%s", lid, time.Now().Add(30*24*time.Hour).Format("02/01/2006 15:04:05"))
+	linID := fmt.Sprintf("LinID=%s&ot=%s", sanitizeCookieHeaderValue(lid), time.Now().Add(30*24*time.Hour).Format("02/01/2006 15:04:05"))
 
 	return fmt.Sprintf("LID=%s; Ecp_ClientId=%s; Ecp_LoginStuts=%s; Ecp_notFirstLogin=%s; Ecp_session=%s; c_m_LinID=%s; c_m_expire=%s; SID_kns_new=%s; KNS2COOKIE=%s",
-		lid, clientID, loginStuts, notFirst, sessionVal, linID, expireDate, sidKns, kns2)
+		sanitizeCookieHeaderValue(lid), sanitizeCookieHeaderValue(clientID), sanitizeCookieHeaderValue(loginStuts),
+		sanitizeCookieHeaderValue(notFirst), sanitizeCookieHeaderValue(sessionVal), sanitizeCookieHeaderValue(linID),
+		expireDate, sanitizeCookieHeaderValue(sidKns), sanitizeCookieHeaderValue(kns2))
 }
 
 // DownloadPaper downloads a verified PDF to the download sandbox.
@@ -1524,7 +1686,7 @@ func (c *CnkiClient) DownloadPaper(ctx context.Context, targetURL, subfolder, de
 		return "", "", "", 0, fmt.Errorf("未能从该文献详情页提取到下载链接（可能该文献无全文下载权限或非期刊文章）")
 	}
 
-	log.Printf("[CNKI Download] Selected download URL: %s\n", downloadURL)
+	log.Printf("[CNKI Download] Selected download URL: %s\n", redactURLForLog(downloadURL))
 
 	if !isCNKIURL(downloadURL) {
 		return "", "", "", 0, fmt.Errorf("unexpected CNKI download host")
@@ -1567,6 +1729,7 @@ func (c *CnkiClient) DownloadPaper(ctx context.Context, targetURL, subfolder, de
 
 	paper, err := savePDFResponse(resp, subfolder, defaultFilename)
 	if err != nil {
+		log.Printf("[CNKI Download] Save failed: %v (HTTP %d, Content-Type=%s)\n", err, resp.StatusCode, resp.Header.Get("Content-Type"))
 		return "", "", "", 0, err
 	}
 	log.Printf("[CNKI Download] Saved PDF %s (%s)\n", paper.RelativePath, FormatFileSize(paper.SizeBytes))

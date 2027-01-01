@@ -18,6 +18,9 @@ import (
 
 func TestDownloadReadsAndContinuesByDefault(t *testing.T) {
 	paperTestEnvironment(t)
+	origValidate := validateDownloadURL
+	validateDownloadURL = func(context.Context, string) error { return nil }
+	t.Cleanup(func() { validateDownloadURL = origValidate })
 	pdf := fixturePDF(t, "第一部分正文", "第二部分正文")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/pdf")
@@ -124,6 +127,9 @@ func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { r
 
 func TestUnpaywallTriesAlternatePDFAndPreservesOptions(t *testing.T) {
 	paperTestEnvironment(t)
+	origValidate := validateDownloadURL
+	validateDownloadURL = func(context.Context, string) error { return nil }
+	t.Cleanup(func() { validateDownloadURL = origValidate })
 	t.Setenv("UNPAYWALL_EMAIL", "reader@example.org")
 	oldClient := literatureHTTPClient
 	t.Cleanup(func() { literatureHTTPClient = oldClient })
@@ -157,6 +163,40 @@ func TestUnpaywallTriesAlternatePDFAndPreservesOptions(t *testing.T) {
 	}
 	if strings.Join(calls, ",") != "api.unpaywall.org,bad.example,good.example" {
 		t.Fatalf("wrong candidate sequence: %v", calls)
+	}
+}
+
+func TestDownloadBlocksSSRFTargets(t *testing.T) {
+	for _, target := range []string{
+		"http://127.0.0.1:5000/health",
+		"http://localhost/paper.pdf",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/internal.pdf",
+		"http://192.168.1.10/router.pdf",
+		"http://[::1]:8080/a.pdf",
+		"http://100.64.0.1/cgnat.pdf",
+	} {
+		if err := validateExternalDownloadURL(context.Background(), target); err == nil {
+			t.Errorf("expected SSRF target %s to be blocked", target)
+		}
+	}
+	if _, err := downloadPDFURL(context.Background(), literatureHTTPClient, "http://127.0.0.1:5000/a.pdf", "", ""); err == nil {
+		t.Fatal("downloadPDFURL must reject loopback target")
+	}
+	if isAllowedCARSIReturnURL("https://evil.example/steal") {
+		t.Fatal("CARSI returnURL must reject untrusted host")
+	}
+	if !isAllowedCARSIReturnURL("https://fsso.cnki.net/Shibboleth.sso/SAML2/POST") {
+		t.Fatal("CARSI returnURL must allow fsso.cnki.net")
+	}
+	if got := sanitizeCookieHeaderValue("abc;\r\nSet-Cookie: evil=1"); strings.ContainsAny(got, ";\r\n") {
+		t.Fatalf("cookie header value not sanitized: %q", got)
+	}
+	if got := redactURLForLog("https://bar.cnki.net/bar/download/order?id=SECRET123"); strings.Contains(got, "SECRET123") {
+		t.Fatalf("redacted URL leaked query secret: %q", got)
+	}
+	if _, err := encryptPassword("pw", "short"); err == nil {
+		t.Fatal("encryptPassword must return error on invalid AES key length")
 	}
 }
 

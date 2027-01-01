@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -18,7 +19,63 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
-var literatureHTTPClient = &http.Client{Timeout: 90 * time.Second}
+var (
+	validateDownloadURL  = validateExternalDownloadURL
+	literatureHTTPClient = &http.Client{
+		Timeout: 90 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			return validateDownloadURL(req.Context(), req.URL.String())
+		},
+	}
+)
+
+func isBlockedDownloadIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() ||
+		ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return true // Carrier-grade NAT 100.64.0.0/10
+	}
+	return false
+}
+
+func validateExternalDownloadURL(ctx context.Context, rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("expected an HTTP(S) PDF URL")
+	}
+	host := strings.Trim(strings.ToLower(u.Hostname()), "[]")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "metadata.google.internal" {
+		return fmt.Errorf("blocked download target host: %s", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedDownloadIP(ip) {
+			return fmt.Errorf("blocked private or loopback IP: %s", ip)
+		}
+		return nil
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return fmt.Errorf("resolve download host %s: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("download host %s resolved to no addresses", host)
+	}
+	for _, a := range addrs {
+		if isBlockedDownloadIP(a.IP) {
+			return fmt.Errorf("download host %s resolves to blocked IP %s", host, a.IP)
+		}
+	}
+	return nil
+}
 
 func isCNKIURL(raw string) bool {
 	u, err := url.Parse(raw)
@@ -189,9 +246,11 @@ func resolveWOSDOI(ctx context.Context, id string) (string, error) {
 }
 
 func downloadPDFURL(ctx context.Context, client *http.Client, rawURL, subfolder, name string) (DownloadedPaper, error) {
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
-		return DownloadedPaper{}, fmt.Errorf("expected an HTTP(S) PDF URL")
+	if err := ctx.Err(); err != nil {
+		return DownloadedPaper{}, err
+	}
+	if err := validateDownloadURL(ctx, rawURL); err != nil {
+		return DownloadedPaper{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {

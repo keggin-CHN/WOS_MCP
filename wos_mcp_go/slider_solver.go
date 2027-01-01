@@ -27,7 +27,7 @@ func toGray(img image.Image) [][]uint8 {
 // gaussianBlur applies a simple 5x5 Gaussian blur.
 func gaussianBlur(src [][]uint8) [][]uint8 {
 	h := len(src)
-	if h == 0 {
+	if h < 5 || len(src[0]) < 5 {
 		return src
 	}
 	w := len(src[0])
@@ -62,6 +62,9 @@ func gaussianBlur(src [][]uint8) [][]uint8 {
 // sobelGradients computes Sobel gradient magnitude and direction.
 func sobelGradients(src [][]uint8) ([][]float64, [][]float64) {
 	h := len(src)
+	if h < 3 || len(src[0]) < 3 {
+		return make([][]float64, 0), make([][]float64, 0)
+	}
 	w := len(src[0])
 	mag := make([][]float64, h)
 	dir := make([][]float64, h)
@@ -89,6 +92,9 @@ func sobelGradients(src [][]uint8) ([][]float64, [][]float64) {
 // nonMaxSuppression applies non-maximum suppression for edge thinning.
 func nonMaxSuppression(mag, dir [][]float64) [][]float64 {
 	h := len(mag)
+	if h < 3 || len(mag[0]) < 3 || len(dir) < h || len(dir[0]) < len(mag[0]) {
+		return make([][]float64, 0)
+	}
 	w := len(mag[0])
 	result := make([][]float64, h)
 	for y := range result {
@@ -127,9 +133,15 @@ func nonMaxSuppression(mag, dir [][]float64) [][]float64 {
 
 // cannyEdge performs Canny edge detection (equivalent to cv2.Canny(img, low, high)).
 func cannyEdge(gray [][]uint8, lowThresh, highThresh float64) [][]uint8 {
+	if len(gray) < 5 || len(gray[0]) < 5 {
+		return gray
+	}
 	blurred := gaussianBlur(gray)
 	mag, dir := sobelGradients(blurred)
 	suppressed := nonMaxSuppression(mag, dir)
+	if len(suppressed) == 0 {
+		return gray
+	}
 
 	h := len(gray)
 	w := len(gray[0])
@@ -227,6 +239,9 @@ func cropEdges(edges [][]uint8, x, y, w, h int) [][]uint8 {
 // matchTemplate performs template matching using normalized cross-correlation
 // (equivalent to cv2.matchTemplate with TM_CCOEFF_NORMED).
 func matchTemplate(bg, tmpl [][]uint8) (int, int) {
+	if len(bg) == 0 || len(tmpl) == 0 || len(bg[0]) == 0 || len(tmpl[0]) == 0 {
+		return 0, 0
+	}
 	bgH := len(bg)
 	bgW := len(bg[0])
 	tmplH := len(tmpl)

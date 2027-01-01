@@ -111,7 +111,8 @@ var (
 		"fsso.cnki.net":             true,
 	}
 
-	// wosCookieHosts lists every host whose cookies are exported after login.
+	// wosCookieHosts lists only Clarivate/WoS hosts whose cookies are exported
+	// after login. Never mix school CAS/IdP cookies into wos_cookies sent to Clarivate.
 	wosCookieHosts = []string{
 		"https://www.webofscience.com",
 		"https://webofscience.com",
@@ -122,29 +123,32 @@ var (
 		"https://www.clarivate.cn",
 		"https://access.clarivate.com",
 		"https://clarivate.com",
-		"https://idp-lib.njfu.edu.cn",
-		"https://uia.njfu.edu.cn",
 	}
 )
 
 func rds(length int) string {
 	b := make([]byte, length)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed: %v", err))
+	}
 	for i := 0; i < length; i++ {
 		b[i] = chars[int(b[i])%len(chars)]
 	}
 	return string(b)
 }
 
-func encryptPassword(password string, aesKey string) string {
+func encryptPassword(password string, aesKey string) (string, error) {
 	if aesKey == "" {
-		return password
+		return password, nil
+	}
+	block, err := aes.NewCipher([]byte(aesKey))
+	if err != nil {
+		return "", fmt.Errorf("invalid CAS AES key: %w", err)
 	}
 	randomPrefix := rds(64)
 	randomIV := rds(16)
 	plaintext := append([]byte(randomPrefix), []byte(password)...)
 
-	block, _ := aes.NewCipher([]byte(aesKey))
 	padding := block.BlockSize() - len(plaintext)%block.BlockSize()
 	padtext := bytes.Repeat([]byte{byte(padding)}, padding)
 	plaintext = append(plaintext, padtext...)
@@ -153,7 +157,7 @@ func encryptPassword(password string, aesKey string) string {
 	mode := cipher.NewCBCEncrypter(block, []byte(randomIV))
 	mode.CryptBlocks(ciphertext, plaintext)
 
-	return base64.StdEncoding.EncodeToString(ciphertext)
+	return base64.StdEncoding.EncodeToString(ciphertext), nil
 }
 
 // rsaEncryptCasPassword reproduces RSAUtils.encryptedString from the CAS
@@ -195,7 +199,7 @@ func rsaEncryptCasPassword(password string) (string, error) {
 // hardcoded RSA public key used by the 2025 login page.
 func encryptCasPassword(password, salt string) (string, error) {
 	if salt != "" {
-		return encryptPassword(password, salt), nil
+		return encryptPassword(password, salt)
 	}
 	return rsaEncryptCasPassword(password)
 }
@@ -345,7 +349,7 @@ func (c *WosLoginClient) doReq(req *http.Request) (*http.Response, string, *goqu
 	if err != nil {
 		return nil, "", nil, err
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewBuffer(body))
 	doc, _ := goquery.NewDocumentFromReader(bytes.NewReader(body))
@@ -774,7 +778,7 @@ func (c *WosLoginClient) finishWosLogin(resp *http.Response, body string, doc *g
 		return "", nil, fmt.Errorf("failed to extract SID from final URL: %s", finalURL)
 	}
 
-	log.Printf("=== Login Success! SID=%s (landed on %s) ===\n", sid, finalURL)
+	log.Printf("=== Login Success! SID=%s (landed on %s) ===\n", maskSecret(sid), finalURL)
 	captureSSOCookiesWithTracker(c.client.Jar, c.cookieTracker)
 
 	cookies := make(map[string]string)
