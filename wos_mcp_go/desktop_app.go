@@ -556,7 +556,7 @@ func (a *DesktopApp) completePendingStep(
 			p.CnkiClient = NewCnkiClient()
 			p.CnkiClient.session.Jar = p.Client.client.Jar
 		}
-		if err := p.CnkiClient.finishLoginAfterSSO(resp, doc); err != nil {
+		if err := p.CnkiClient.finishLoginAfterSSOWithTracker(resp, doc, p.Client.cookieTracker); err != nil {
 			var chErr *AuthChallengeError
 			if errors.As(err, &chErr) && chErr.Pending != nil {
 				chErr.Pending.Service = "cnki"
@@ -646,6 +646,7 @@ func (a *DesktopApp) LogoutClearSessions() ActionResult {
 	cfg["wos_last_auth"] = ""
 	cfg["cnki_last_auth"] = ""
 	delete(cfg, "uia_cookies")
+	delete(cfg, "sso_cookies")
 	_ = SaveConfig(cfg)
 	clearSharedSSOCookies()
 	clearPendingAuth()

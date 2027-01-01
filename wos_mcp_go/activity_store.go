@@ -37,6 +37,7 @@ type LogEntry struct {
 
 type ChartDatum struct {
 	Label string `json:"label"`
+	Range string `json:"range,omitempty"`
 	Value int    `json:"value"`
 }
 
@@ -114,66 +115,89 @@ func RecordActivity(kind, service, title, detail string, durationMS int64, statu
 	activityMu.Unlock()
 }
 
+type chartBucket struct {
+	start time.Time
+	label string
+	rng   string
+}
+
+func startOfLocalDay(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+}
+
+// buildEvenDayBuckets partitions [cutoff, cutoff+totalDays) into numBuckets
+// contiguous local-day buckets whose labels end on the bucket's inclusive end date
+// (so the rightmost bucket always ends on today rather than a stale start date).
+func buildEvenDayBuckets(cutoff time.Time, totalDays, numBuckets int) []chartBucket {
+	buckets := make([]chartBucket, 0, numBuckets)
+	for i := 0; i < numBuckets; i++ {
+		startOff := (i * totalDays) / numBuckets
+		endOffExcl := ((i + 1) * totalDays) / numBuckets
+		if endOffExcl <= startOff {
+			endOffExcl = startOff + 1
+		}
+		start := cutoff.AddDate(0, 0, startOff)
+		endIncl := cutoff.AddDate(0, 0, endOffExcl-1)
+		lbl := endIncl.Format("01/02")
+		rng := lbl
+		if !start.Equal(endIncl) {
+			rng = start.Format("01/02") + "–" + endIncl.Format("01/02")
+		}
+		buckets = append(buckets, chartBucket{start: start, label: lbl, rng: rng})
+	}
+	return buckets
+}
+
 func BuildDashboardData(rangeKey string) DashboardData {
-	now := time.Now()
+	return buildDashboardDataAt(rangeKey, time.Now())
+}
+
+func buildDashboardDataAt(rangeKey string, now time.Time) DashboardData {
+	today := startOfLocalDay(now)
 	var cutoff time.Time
-	var barLabels []string
-	var barStarts []time.Time
-	var lineLabels []string
-	var lineStarts []time.Time
+	var barBuckets []chartBucket
+	var lineBuckets []chartBucket
 
 	switch rangeKey {
 	case "7d":
-		cutoff = now.AddDate(0, 0, -6).Truncate(24 * time.Hour)
-		for i := 0; i < 7; i++ {
-			t := cutoff.AddDate(0, 0, i)
-			lbl := t.Format("01/02")
-			barLabels = append(barLabels, lbl)
-			barStarts = append(barStarts, t)
-			lineLabels = append(lineLabels, lbl)
-			lineStarts = append(lineStarts, t)
-		}
+		cutoff = today.AddDate(0, 0, -6)
+		barBuckets = buildEvenDayBuckets(cutoff, 7, 7)
+		lineBuckets = buildEvenDayBuckets(cutoff, 7, 7)
 	case "90d":
 		rangeKey = "90d"
-		cutoff = now.AddDate(0, 0, -89).Truncate(24 * time.Hour)
-		for i := 0; i < 12; i++ {
-			t := cutoff.AddDate(0, 0, i*7)
-			barLabels = append(barLabels, t.Format("01/02"))
-			barStarts = append(barStarts, t)
-		}
-		for i := 0; i < 7; i++ {
-			t := cutoff.AddDate(0, 0, i*13)
-			lineLabels = append(lineLabels, t.Format("01/02"))
-			lineStarts = append(lineStarts, t)
-		}
+		cutoff = today.AddDate(0, 0, -89)
+		barBuckets = buildEvenDayBuckets(cutoff, 90, 12)
+		lineBuckets = buildEvenDayBuckets(cutoff, 90, 7)
 	case "1y":
 		cutoff = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).AddDate(0, -11, 0)
 		for i := 0; i < 12; i++ {
 			t := cutoff.AddDate(0, i, 0)
-			barLabels = append(barLabels, t.Format("01月"))
-			barStarts = append(barStarts, t)
+			barBuckets = append(barBuckets, chartBucket{
+				start: t,
+				label: t.Format("01月"),
+				rng:   t.Format("2006/01"),
+			})
 		}
 		for i := 0; i < 7; i++ {
-			t := cutoff.AddDate(0, i*2, 0)
-			if t.After(now) {
-				t = now
+			startIdx := (i * 12) / 7
+			endIdxExcl := ((i + 1) * 12) / 7
+			if endIdxExcl <= startIdx {
+				endIdxExcl = startIdx + 1
 			}
-			lineLabels = append(lineLabels, t.Format("06/01"))
-			lineStarts = append(lineStarts, t)
+			start := cutoff.AddDate(0, startIdx, 0)
+			endIncl := cutoff.AddDate(0, endIdxExcl-1, 0)
+			lbl := endIncl.Format("06/01")
+			rng := lbl
+			if startIdx != endIdxExcl-1 {
+				rng = start.Format("06/01") + "–" + lbl
+			}
+			lineBuckets = append(lineBuckets, chartBucket{start: start, label: lbl, rng: rng})
 		}
 	default:
 		rangeKey = "30d"
-		cutoff = now.AddDate(0, 0, -29).Truncate(24 * time.Hour)
-		for i := 0; i < 10; i++ {
-			t := cutoff.AddDate(0, 0, i*3)
-			barLabels = append(barLabels, t.Format("01/02"))
-			barStarts = append(barStarts, t)
-		}
-		for i := 0; i < 7; i++ {
-			t := cutoff.AddDate(0, 0, i*4)
-			lineLabels = append(lineLabels, t.Format("01/02"))
-			lineStarts = append(lineStarts, t)
-		}
+		cutoff = today.AddDate(0, 0, -29)
+		barBuckets = buildEvenDayBuckets(cutoff, 30, 30)
+		lineBuckets = buildEvenDayBuckets(cutoff, 30, 7)
 	}
 
 	activityMu.Lock()
@@ -182,9 +206,9 @@ func BuildDashboardData(rangeKey string) DashboardData {
 	copy(snapshot, activityEntries)
 	activityMu.Unlock()
 
-	barCounts := make([]int, len(barLabels))
-	lineTotals := make([]int, len(lineLabels))
-	lineOK := make([]int, len(lineLabels))
+	barCounts := make([]int, len(barBuckets))
+	lineTotals := make([]int, len(lineBuckets))
+	lineOK := make([]int, len(lineBuckets))
 
 	var total, searches, downloads, okCount int
 	recent := make([]ActivityEntry, 0, 50)
@@ -193,7 +217,7 @@ func BuildDashboardData(rangeKey string) DashboardData {
 		if len(recent) < 50 {
 			recent = append(recent, e)
 		}
-		t := time.UnixMilli(e.UnixMS)
+		t := time.UnixMilli(e.UnixMS).In(now.Location())
 		if t.Before(cutoff) {
 			continue
 		}
@@ -208,14 +232,14 @@ func BuildDashboardData(rangeKey string) DashboardData {
 			okCount++
 		}
 
-		for i := len(barStarts) - 1; i >= 0; i-- {
-			if !t.Before(barStarts[i]) {
+		for i := len(barBuckets) - 1; i >= 0; i-- {
+			if !t.Before(barBuckets[i].start) {
 				barCounts[i]++
 				break
 			}
 		}
-		for i := len(lineStarts) - 1; i >= 0; i-- {
-			if !t.Before(lineStarts[i]) {
+		for i := len(lineBuckets) - 1; i >= 0; i-- {
+			if !t.Before(lineBuckets[i].start) {
 				lineTotals[i]++
 				if e.Status == "ok" {
 					lineOK[i]++
@@ -225,15 +249,15 @@ func BuildDashboardData(rangeKey string) DashboardData {
 		}
 	}
 
-	barData := make([]ChartDatum, len(barLabels))
-	for i, lbl := range barLabels {
-		barData[i] = ChartDatum{Label: lbl, Value: barCounts[i]}
+	barData := make([]ChartDatum, len(barBuckets))
+	for i, b := range barBuckets {
+		barData[i] = ChartDatum{Label: b.label, Range: b.rng, Value: barCounts[i]}
 	}
 
-	lineData := make([]ChartDatum, len(lineLabels))
+	lineData := make([]ChartDatum, len(lineBuckets))
 	peak, low, sum := 0, 100, 0
 	nonEmpty := 0
-	for i, lbl := range lineLabels {
+	for i, b := range lineBuckets {
 		pct := 0
 		if lineTotals[i] > 0 {
 			pct = (lineOK[i] * 100) / lineTotals[i]
@@ -246,7 +270,7 @@ func BuildDashboardData(rangeKey string) DashboardData {
 				low = pct
 			}
 		}
-		lineData[i] = ChartDatum{Label: lbl, Value: pct}
+		lineData[i] = ChartDatum{Label: b.label, Range: b.rng, Value: pct}
 	}
 	avg := 0
 	if nonEmpty > 0 {

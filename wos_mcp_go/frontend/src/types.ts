@@ -53,6 +53,7 @@ export interface SnapshotResult {
 
 export interface ChartDatum {
   label: string;
+  range?: string;
   value: number;
 }
 

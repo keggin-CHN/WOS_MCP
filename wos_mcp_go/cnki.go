@@ -414,10 +414,8 @@ func reloginFresh() (*CnkiClient, error) {
 func (c *CnkiClient) login(username string, password string) error {
 	log.Println("Authenticating CNKI via SSO...")
 
-	injectSharedSSOCookies(c.session.Jar)
-	loginClient := NewWosLoginClient(username, password)
+	loginClient := NewWosLoginClientWithJar(username, password, c.session.Jar)
 	loginClient.service = "cnki"
-	loginClient.client.Jar = c.session.Jar
 
 	req, _ := http.NewRequest("GET", "https://fsso.cnki.net", nil)
 	req.Header.Set("User-Agent", userAgent)
@@ -463,10 +461,14 @@ func (c *CnkiClient) login(username string, password string) error {
 		return fmt.Errorf("CNKI SSO failed: %w", err)
 	}
 
-	return c.finishLoginAfterSSO(resp, finalDoc)
+	return c.finishLoginAfterSSOWithTracker(resp, finalDoc, loginClient.cookieTracker)
 }
 
 func (c *CnkiClient) finishLoginAfterSSO(resp *http.Response, finalDoc *goquery.Document) error {
+	return c.finishLoginAfterSSOWithTracker(resp, finalDoc, nil)
+}
+
+func (c *CnkiClient) finishLoginAfterSSOWithTracker(resp *http.Response, finalDoc *goquery.Document, tracker *ssoCookieTracker) error {
 	finalURL := resp.Request.URL.String()
 	if isCasDynamicCodePage(finalURL, finalDoc) {
 		loginClient := NewWosLoginClient("", "")
@@ -500,7 +502,7 @@ func (c *CnkiClient) finishLoginAfterSSO(resp *http.Response, finalDoc *goquery.
 		log.Println("CNKI fsso callback done (LID/Ecp_ClientId acquired)")
 	}
 
-	captureSSOCookies(c.session.Jar)
+	captureSSOCookiesWithTracker(c.session.Jar, tracker)
 	log.Println("CNKI login successful!")
 	return nil
 }

@@ -315,21 +315,25 @@ func verifyWosSession(sid string, cookies map[string]string) bool {
 	client := &http.Client{Timeout: 15 * time.Second, Transport: newUTLSTransport()}
 	resp, err := client.Do(req)
 	if err != nil {
+		log.Printf("[WOS Verify] 请求失败: %v\n", err)
 		return false
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
+		log.Printf("[WOS Verify] 会话校验返回非 200 状态码: HTTP %d\n", resp.StatusCode)
 		return false
 	}
 
 	body, _ := io.ReadAll(resp.Body)
 	if strings.Contains(string(body), "Server.sessionExpired") {
+		log.Println("[WOS Verify] 服务端返回 Server.sessionExpired")
 		return false
 	}
 
 	parsedData, err := parseWosResponse(body)
 	if err != nil || len(parsedData) == 0 {
+		log.Printf("[WOS Verify] 响应解析失败或为空 (err=%v, items=%d)\n", err, len(parsedData))
 		return false
 	}
 
@@ -340,6 +344,7 @@ func verifyWosSession(sid string, cookies map[string]string) bool {
 			}
 		}
 	}
+	log.Println("[WOS Verify] 响应中未包含有效 records")
 	return false
 }
 

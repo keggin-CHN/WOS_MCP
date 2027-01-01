@@ -106,7 +106,7 @@ export function AreaChart({ data }: { data: ChartDatum[] }) {
           className="absolute top-0 -translate-x-1/2 px-2 py-1 rounded-md bg-gray-800/95 border border-white/10 shadow-xl text-[10px] text-gray-100 font-medium tabular-nums pointer-events-none z-10 whitespace-nowrap"
           style={{ left: `${points[hovered].x}%` }}
         >
-          {points[hovered].label}：{points[hovered].value}%
+          {points[hovered].range || points[hovered].label}：{points[hovered].value}%
         </div>
       )}
 

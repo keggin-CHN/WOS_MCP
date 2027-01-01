@@ -106,9 +106,10 @@ var (
 	authPausedReason string
 
 	// sharedSSOCookies stores CAS/IdP cookies obtained in the latest successful
-	// login so the second service (e.g. CNKI after WoS) can reuse CASTGC silently.
+	// login (including full Path/Domain/Expires metadata) so the second service
+	// (e.g. CNKI after WoS) can reuse CASTGC and IdP sessions silently.
 	sharedSSOMu      sync.Mutex
-	sharedSSOCookies map[string][]*http.Cookie
+	sharedSSOCookies []PersistedCookie
 	sharedSSOAt      time.Time
 
 	jsRedirectRe  = regexp.MustCompile(`(?:(?:window|top|self)\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]|(?:(?:window|top|self)\.)?location\.(?:replace|assign)\(\s*['"]([^'"]+)['"]`)
@@ -176,43 +177,454 @@ func (p *PendingAuthSession) ToPublic() *AuthChallenge {
 	}
 }
 
+// PersistedCookie stores an SSO cookie together with its RFC 6265 metadata so
+// cookies scoped to sub-paths such as /authserver/ survive restarts intact.
+type PersistedCookie struct {
+	Host      string `json:"host"`
+	Name      string `json:"name"`
+	Value     string `json:"value"`
+	Domain    string `json:"domain,omitempty"`
+	Path      string `json:"path"`
+	ExpiresAt string `json:"expires_at,omitempty"` // RFC3339 UTC; empty means session cookie
+	Secure    bool   `json:"secure,omitempty"`
+	HttpOnly  bool   `json:"http_only,omitempty"`
+}
+
+func (pc PersistedCookie) key() string {
+	return strings.ToLower(pc.Host) + "|" + normalizeCookiePath(pc.Path) + "|" + pc.Name
+}
+
+func (pc PersistedCookie) isExpired(now time.Time) bool {
+	if pc.ExpiresAt == "" {
+		return false
+	}
+	exp, err := time.Parse(time.RFC3339, pc.ExpiresAt)
+	if err != nil {
+		return false
+	}
+	return !exp.After(now)
+}
+
+func (pc PersistedCookie) toHTTPCookie() *http.Cookie {
+	p := normalizeCookiePath(pc.Path)
+	ck := &http.Cookie{
+		Name:     pc.Name,
+		Value:    pc.Value,
+		Path:     p,
+		Secure:   pc.Secure,
+		HttpOnly: pc.HttpOnly,
+	}
+	if pc.Domain != "" && !strings.HasPrefix(pc.Name, "__Host-") {
+		ck.Domain = pc.Domain
+	}
+	if strings.HasPrefix(pc.Name, "__Host-") {
+		ck.Domain = ""
+		ck.Path = "/"
+		ck.Secure = true
+	}
+	if pc.ExpiresAt != "" {
+		if exp, err := time.Parse(time.RFC3339, pc.ExpiresAt); err == nil {
+			ck.Expires = exp
+		}
+	}
+	return ck
+}
+
+func normalizeCookiePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "/" + p
+	}
+	return p
+}
+
+// defaultCookiePath mirrors RFC 6265 §5.1.4 default-path computation.
+func defaultCookiePath(reqPath string) string {
+	if reqPath == "" || !strings.HasPrefix(reqPath, "/") {
+		return "/"
+	}
+	if strings.Count(reqPath, "/") <= 1 {
+		return "/"
+	}
+	idx := strings.LastIndex(reqPath, "/")
+	if idx <= 0 {
+		return "/"
+	}
+	return reqPath[:idx]
+}
+
+func isTrackedSSOHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "uia.njfu.edu.cn" || h == "idp-lib.njfu.edu.cn"
+}
+
+func isTransientSessionCookie(name, expiresAt string) bool {
+	if expiresAt != "" {
+		return false
+	}
+	switch strings.ToUpper(name) {
+	case "SESSION", "JSESSIONID":
+		return true
+	default:
+		return false
+	}
+}
+
+type trackedCookieEvent struct {
+	Cookie  PersistedCookie
+	Deleted bool
+}
+
+// ssoCookieTracker records Set-Cookie metadata (Path, Domain, Expires, flags)
+// from uia.njfu.edu.cn and idp-lib.njfu.edu.cn because Go's cookiejar.Cookies
+// strips all attributes other than Name and Value.
+type ssoCookieTracker struct {
+	mu      sync.Mutex
+	records map[string]trackedCookieEvent
+}
+
+func newSSOCookieTracker() *ssoCookieTracker {
+	return &ssoCookieTracker{records: make(map[string]trackedCookieEvent)}
+}
+
+func (t *ssoCookieTracker) recordResponse(req *http.Request, resp *http.Response) {
+	if t == nil || req == nil || resp == nil || req.URL == nil {
+		return
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	if !isTrackedSSOHost(host) {
+		return
+	}
+	cookies := resp.Cookies()
+	if len(cookies) == 0 {
+		return
+	}
+	now := time.Now().UTC()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, ck := range cookies {
+		if ck == nil || ck.Name == "" {
+			continue
+		}
+		path := strings.TrimSpace(ck.Path)
+		if path == "" {
+			path = defaultCookiePath(req.URL.Path)
+		}
+		path = normalizeCookiePath(path)
+
+		deleted := ck.Value == "" || ck.MaxAge < 0
+		expiresAt := ""
+		if ck.MaxAge > 0 {
+			expiresAt = now.Add(time.Duration(ck.MaxAge) * time.Second).Format(time.RFC3339)
+		} else if !ck.Expires.IsZero() {
+			if !ck.Expires.After(now) {
+				deleted = true
+			} else {
+				expiresAt = ck.Expires.UTC().Format(time.RFC3339)
+			}
+		}
+
+		pc := PersistedCookie{
+			Host:      host,
+			Name:      ck.Name,
+			Value:     ck.Value,
+			Domain:    ck.Domain,
+			Path:      path,
+			ExpiresAt: expiresAt,
+			Secure:    ck.Secure,
+			HttpOnly:  ck.HttpOnly,
+		}
+		t.records[pc.key()] = trackedCookieEvent{Cookie: pc, Deleted: deleted}
+	}
+}
+
+func (t *ssoCookieTracker) snapshot() []trackedCookieEvent {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]trackedCookieEvent, 0, len(t.records))
+	for _, ev := range t.records {
+		out = append(out, ev)
+	}
+	return out
+}
+
+func formatCookieSummary(cookies []PersistedCookie) string {
+	if len(cookies) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(cookies))
+	for _, pc := range cookies {
+		meta := "session"
+		if pc.ExpiresAt != "" {
+			meta = "exp=" + pc.ExpiresAt
+		}
+		if pc.HttpOnly {
+			meta += ",HttpOnly"
+		}
+		if pc.Secure {
+			meta += ",Secure"
+		}
+		parts = append(parts, fmt.Sprintf("%s%s %s(%s)", pc.Host, normalizeCookiePath(pc.Path), pc.Name, meta))
+	}
+	return strings.Join(parts, " | ")
+}
+
+var ssoProbeURLs = []string{
+	"https://uia.njfu.edu.cn/",
+	"https://uia.njfu.edu.cn/authserver/",
+	"https://uia.njfu.edu.cn/authserver/login",
+	"https://idp-lib.njfu.edu.cn/",
+	"https://idp-lib.njfu.edu.cn/idp/",
+	"https://idp-lib.njfu.edu.cn/idp/profile/SAML2/POST/SSO",
+}
+
+func loadPersistedSSOCookies(cfg Config, now time.Time) (active []PersistedCookie, expired []PersistedCookie) {
+	seen := make(map[string]bool)
+	if rawList, ok := cfg["sso_cookies"].([]interface{}); ok {
+		for _, item := range rawList {
+			m, ok := item.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			host, _ := m["host"].(string)
+			name, _ := m["name"].(string)
+			val, _ := m["value"].(string)
+			if !isTrackedSSOHost(host) || name == "" || val == "" {
+				continue
+			}
+			domain, _ := m["domain"].(string)
+			path, _ := m["path"].(string)
+			exp, _ := m["expires_at"].(string)
+			sec, _ := m["secure"].(bool)
+			httpOnly, _ := m["http_only"].(bool)
+			pc := PersistedCookie{
+				Host:      strings.ToLower(host),
+				Name:      name,
+				Value:     val,
+				Domain:    domain,
+				Path:      normalizeCookiePath(path),
+				ExpiresAt: exp,
+				Secure:    sec,
+				HttpOnly:  httpOnly,
+			}
+			if pc.isExpired(now) {
+				expired = append(expired, pc)
+				continue
+			}
+			k := pc.key()
+			if !seen[k] {
+				seen[k] = true
+				active = append(active, pc)
+			}
+		}
+	}
+	// Backward compatibility: migrate legacy flat uia_cookies map for names not
+	// already stored in sso_cookies.
+	existingUIAName := make(map[string]bool)
+	for _, pc := range active {
+		if strings.EqualFold(pc.Host, "uia.njfu.edu.cn") {
+			existingUIAName[pc.Name] = true
+		}
+	}
+	for name, rawVal := range getMap(cfg, "uia_cookies") {
+		val, ok := rawVal.(string)
+		if !ok || name == "" || val == "" || existingUIAName[name] {
+			continue
+		}
+		pc := PersistedCookie{
+			Host:  "uia.njfu.edu.cn",
+			Name:  name,
+			Value: val,
+			Path:  "/",
+		}
+		k := pc.key()
+		if !seen[k] {
+			seen[k] = true
+			active = append(active, pc)
+		}
+	}
+	return active, expired
+}
+
+func sortPersistedCookies(list []PersistedCookie) {
+	// Insertion sort keeps imports minimal (no extra sort import required).
+	for i := 1; i < len(list); i++ {
+		cur := list[i]
+		j := i - 1
+		for j >= 0 && list[j].key() > cur.key() {
+			list[j+1] = list[j]
+			j--
+		}
+		list[j+1] = cur
+	}
+}
+
+func mergeSSOCookies(existing []PersistedCookie, events []trackedCookieEvent, jarProbed []PersistedCookie, now time.Time) (persisted []PersistedCookie, memSnap []PersistedCookie, deleted []string) {
+	merged := make(map[string]PersistedCookie, len(existing)+len(events)+len(jarProbed))
+	byHostName := make(map[string]string)
+
+	for _, pc := range existing {
+		if pc.isExpired(now) || pc.Name == "" || pc.Value == "" {
+			continue
+		}
+		pc.Host = strings.ToLower(pc.Host)
+		pc.Path = normalizeCookiePath(pc.Path)
+		k := pc.key()
+		merged[k] = pc
+		byHostName[pc.Host+"|"+pc.Name] = k
+	}
+
+	memMerged := make(map[string]PersistedCookie, len(merged))
+	for k, pc := range merged {
+		memMerged[k] = pc
+	}
+
+	for _, ev := range events {
+		pc := ev.Cookie
+		pc.Host = strings.ToLower(pc.Host)
+		pc.Path = normalizeCookiePath(pc.Path)
+		k := pc.key()
+		if ev.Deleted || pc.isExpired(now) {
+			if _, ok := merged[k]; ok {
+				deleted = append(deleted, fmt.Sprintf("%s%s %s", pc.Host, pc.Path, pc.Name))
+			}
+			delete(merged, k)
+			delete(memMerged, k)
+			if byHostName[pc.Host+"|"+pc.Name] == k {
+				delete(byHostName, pc.Host+"|"+pc.Name)
+			}
+			continue
+		}
+		memMerged[k] = pc
+		if !isTransientSessionCookie(pc.Name, pc.ExpiresAt) {
+			merged[k] = pc
+			byHostName[pc.Host+"|"+pc.Name] = k
+		}
+	}
+
+	for _, pc := range jarProbed {
+		if pc.Name == "" || pc.Value == "" {
+			continue
+		}
+		pc.Host = strings.ToLower(pc.Host)
+		pc.Path = normalizeCookiePath(pc.Path)
+		// If we already know richer metadata for this (host, name) with the same value,
+		// keep the existing entry (don't duplicate under a deeper probe URL path).
+		if existingKey, ok := byHostName[pc.Host+"|"+pc.Name]; ok {
+			if cur, exists := memMerged[existingKey]; exists && cur.Value == pc.Value {
+				continue
+			}
+		}
+		k := pc.key()
+		if _, exists := memMerged[k]; !exists {
+			memMerged[k] = pc
+		}
+		if !isTransientSessionCookie(pc.Name, pc.ExpiresAt) {
+			if _, exists := merged[k]; !exists {
+				merged[k] = pc
+				byHostName[pc.Host+"|"+pc.Name] = k
+			}
+		}
+	}
+
+	persisted = make([]PersistedCookie, 0, len(merged))
+	for _, pc := range merged {
+		persisted = append(persisted, pc)
+	}
+	sortPersistedCookies(persisted)
+
+	memSnap = make([]PersistedCookie, 0, len(memMerged))
+	for _, pc := range memMerged {
+		memSnap = append(memSnap, pc)
+	}
+	sortPersistedCookies(memSnap)
+	return persisted, memSnap, deleted
+}
+
 func captureSSOCookies(jar http.CookieJar) {
+	captureSSOCookiesWithTracker(jar, nil)
+}
+
+func captureSSOCookiesWithTracker(jar http.CookieJar, tracker *ssoCookieTracker) {
 	if jar == nil {
 		return
 	}
-	hosts := []string{
-		"https://uia.njfu.edu.cn",
-		"https://idp-lib.njfu.edu.cn",
+	now := time.Now().UTC()
+	var events []trackedCookieEvent
+	if tracker != nil {
+		events = tracker.snapshot()
 	}
-	snap := make(map[string][]*http.Cookie, len(hosts))
-	persisted := make(map[string]string)
-	for _, h := range hosts {
-		u, err := url.Parse(h)
+
+	var probed []PersistedCookie
+	seenHostNameVal := make(map[string]bool)
+	for _, rawURL := range ssoProbeURLs {
+		u, err := url.Parse(rawURL)
 		if err != nil {
 			continue
 		}
-		var copied []*http.Cookie
+		host := strings.ToLower(u.Hostname())
+		probePath := normalizeCookiePath(u.Path)
 		for _, ck := range jar.Cookies(u) {
-			c := *ck
-			copied = append(copied, &c)
-			if strings.EqualFold(u.Hostname(), "uia.njfu.edu.cn") && ck.Name != "" && ck.Value != "" {
-				persisted[ck.Name] = ck.Value
+			if ck.Name == "" || ck.Value == "" {
+				continue
 			}
-		}
-		if len(copied) > 0 {
-			snap[h] = copied
+			// Shorter probe URLs come first, so skip duplicates with the same value
+			// that merely showed up again on deeper paths.
+			dedup := host + "|" + ck.Name + "|" + ck.Value
+			if seenHostNameVal[dedup] {
+				continue
+			}
+			seenHostNameVal[dedup] = true
+			probed = append(probed, PersistedCookie{
+				Host:  host,
+				Name:  ck.Name,
+				Value: ck.Value,
+				Path:  probePath,
+			})
 		}
 	}
-	if len(snap) > 0 {
+
+	cfg := LoadConfig()
+	existing, expired := loadPersistedSSOCookies(cfg, now)
+	if len(expired) > 0 {
+		log.Printf("[SSO Cookie] 已清理过期的本地 Cookie: %s\n", formatCookieSummary(expired))
+	}
+	persisted, memSnap, deleted := mergeSSOCookies(existing, events, probed, now)
+	if len(deleted) > 0 {
+		log.Printf("[SSO Cookie] 服务端已清除/过期 Cookie: %s\n", strings.Join(deleted, " | "))
+	}
+
+	if len(memSnap) > 0 {
 		sharedSSOMu.Lock()
-		sharedSSOCookies = snap
+		sharedSSOCookies = memSnap
 		sharedSSOAt = time.Now()
 		sharedSSOMu.Unlock()
 	}
-	if len(persisted) > 0 {
-		cfg := LoadConfig()
-		cfg["uia_cookies"] = persisted
-		_ = SaveConfig(cfg)
+
+	if len(persisted) > 0 || len(deleted) > 0 || len(expired) > 0 {
+		cfg["sso_cookies"] = persisted
+		legacyUIA := make(map[string]string)
+		for _, pc := range persisted {
+			if strings.EqualFold(pc.Host, "uia.njfu.edu.cn") && !isTransientSessionCookie(pc.Name, pc.ExpiresAt) {
+				legacyUIA[pc.Name] = pc.Value
+			}
+		}
+		if len(legacyUIA) > 0 {
+			cfg["uia_cookies"] = legacyUIA
+		} else {
+			delete(cfg, "uia_cookies")
+		}
+		if err := SaveConfig(cfg); err != nil {
+			log.Printf("[SSO Cookie] 持久化失败: %v\n", err)
+		} else {
+			log.Printf("[SSO Cookie] 已捕获并持久化 %d 个 Cookie: %s\n", len(persisted), formatCookieSummary(persisted))
+		}
 	}
 }
 
@@ -220,39 +632,48 @@ func injectSharedSSOCookies(jar http.CookieJar) {
 	if jar == nil {
 		return
 	}
-	// Restore persisted UIA cookies (including device trust cookie) first.
+	now := time.Now().UTC()
 	cfg := LoadConfig()
-	if uiaMap := getMap(cfg, "uia_cookies"); len(uiaMap) > 0 {
-		if u, err := url.Parse("https://uia.njfu.edu.cn"); err == nil {
-			var cks []*http.Cookie
-			for k, v := range uiaMap {
-				if vs, ok := v.(string); ok && vs != "" {
-					cks = append(cks, &http.Cookie{Name: k, Value: vs, Path: "/"})
-				}
-			}
-			if len(cks) > 0 {
-				jar.SetCookies(u, cks)
-			}
-		}
+	persisted, expired := loadPersistedSSOCookies(cfg, now)
+	if len(expired) > 0 {
+		log.Printf("[SSO Cookie] 跳过已过期的持久化 Cookie: %s\n", formatCookieSummary(expired))
+	}
+
+	toInject := make(map[string]PersistedCookie, len(persisted))
+	for _, pc := range persisted {
+		toInject[pc.key()] = pc
 	}
 
 	sharedSSOMu.Lock()
-	defer sharedSSOMu.Unlock()
-	if len(sharedSSOCookies) == 0 || time.Since(sharedSSOAt) > 2*time.Hour {
+	if len(sharedSSOCookies) > 0 && time.Since(sharedSSOAt) <= 2*time.Hour {
+		for _, pc := range sharedSSOCookies {
+			if pc.isExpired(now) {
+				continue
+			}
+			toInject[pc.key()] = pc
+		}
+	}
+	sharedSSOMu.Unlock()
+
+	if len(toInject) == 0 {
 		return
 	}
-	for h, cks := range sharedSSOCookies {
-		u, err := url.Parse(h)
+
+	list := make([]PersistedCookie, 0, len(toInject))
+	for _, pc := range toInject {
+		list = append(list, pc)
+	}
+	sortPersistedCookies(list)
+
+	for _, pc := range list {
+		target := "https://" + pc.Host + normalizeCookiePath(pc.Path)
+		u, err := url.Parse(target)
 		if err != nil {
 			continue
 		}
-		var copied []*http.Cookie
-		for _, ck := range cks {
-			c := *ck
-			copied = append(copied, &c)
-		}
-		jar.SetCookies(u, copied)
+		jar.SetCookies(u, []*http.Cookie{pc.toHTTPCookie()})
 	}
+	log.Printf("[SSO Cookie] 已恢复 %d 个会话 Cookie: %s\n", len(list), formatCookieSummary(list))
 }
 
 func clearSharedSSOCookies() {
@@ -1049,7 +1470,8 @@ func submitDynamicCodeResponse(p *PendingAuthSession, dynamicCode string) (*http
 	}
 	data.Set("_eventId", eventID)
 	if eventID == "doubleSubmit" {
-		// Align strictly with NJFU CAS direct doubleSubmit form contract.
+		// Align with NJFU CAS doubleSubmit form contract and preserve rememberMe
+		// so the 7-day CASTGC ticket is requested across the 2FA step as well.
 		data.Set("phone", p.Phone)
 		data.Set("loginType", "2")
 		doubleType := strings.TrimSpace(p.DoubleType)
@@ -1058,10 +1480,9 @@ func submitDynamicCodeResponse(p *PendingAuthSession, dynamicCode string) (*http
 		}
 		data.Set("type", doubleType)
 		data.Set("submit", "登 录")
-	} else {
-		data.Set("rememberMe", "true")
-		data.Set("rmShown", "1")
 	}
+	data.Set("rememberMe", "true")
+	data.Set("rmShown", "1")
 
 	action := p.FormAction
 	if action == "" {

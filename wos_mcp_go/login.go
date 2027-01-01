@@ -203,7 +203,8 @@ func encryptCasPassword(password, salt string) (string, error) {
 // locationSanitizingTransport intercepts HTTP responses and fixes malformed Location
 // headers (e.g. from Clarivate SAML redirects) before Go's net/http url.Parse fails.
 type locationSanitizingTransport struct {
-	Transport http.RoundTripper
+	Transport  http.RoundTripper
+	onResponse func(req *http.Request, resp *http.Response)
 }
 
 func (t *locationSanitizingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -214,6 +215,10 @@ func (t *locationSanitizingTransport) RoundTrip(req *http.Request) (*http.Respon
 	resp, err := tr.RoundTrip(req)
 	if err != nil || resp == nil {
 		return resp, err
+	}
+
+	if t.onResponse != nil {
+		t.onResponse(req, resp)
 	}
 
 	if loc := resp.Header.Get("Location"); loc != "" {
@@ -285,26 +290,39 @@ func extractSID(text string) string {
 }
 
 type WosLoginClient struct {
-	client      *http.Client
-	username    string
-	password    string
-	service     string
-	capturedSID string
+	client        *http.Client
+	username      string
+	password      string
+	service       string
+	capturedSID   string
+	cookieTracker *ssoCookieTracker
 }
 
 func NewWosLoginClient(username, password string) *WosLoginClient {
 	jar, _ := newCookieJar()
+	return NewWosLoginClientWithJar(username, password, jar)
+}
+
+func NewWosLoginClientWithJar(username, password string, jar http.CookieJar) *WosLoginClient {
+	if jar == nil {
+		jar, _ = newCookieJar()
+	}
 	injectSharedSSOCookies(jar)
+	tracker := newSSOCookieTracker()
 	client := &http.Client{
-		Jar:       jar,
-		Timeout:   30 * time.Second,
-		Transport: &locationSanitizingTransport{Transport: newUTLSTransport()},
+		Jar:     jar,
+		Timeout: 30 * time.Second,
+		Transport: &locationSanitizingTransport{
+			Transport:  newUTLSTransport(),
+			onResponse: tracker.recordResponse,
+		},
 	}
 	return &WosLoginClient{
-		client:   client,
-		username: username,
-		password: password,
-		service:  "wos",
+		client:        client,
+		username:      username,
+		password:      password,
+		service:       "wos",
+		cookieTracker: tracker,
 	}
 }
 
@@ -757,7 +775,7 @@ func (c *WosLoginClient) finishWosLogin(resp *http.Response, body string, doc *g
 	}
 
 	log.Printf("=== Login Success! SID=%s (landed on %s) ===\n", sid, finalURL)
-	captureSSOCookies(c.client.Jar)
+	captureSSOCookiesWithTracker(c.client.Jar, c.cookieTracker)
 
 	cookies := make(map[string]string)
 	for _, domain := range wosCookieHosts {

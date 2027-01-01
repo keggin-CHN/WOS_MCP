@@ -95,7 +95,7 @@ function statusBadge(status: ActivityEntry["status"]) {
 export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
-  const [dateRange, setDateRange] = useState<DateRange>("30d");
+  const [dateRange, setDateRange] = useState<DateRange>("7d");
   const [dateDropdownOpen, setDateDropdownOpen] = useState(false);
   const [hoveredBar, setHoveredBar] = useState<number | null>(null);
   const [globalSearch, setGlobalSearch] = useState("");
@@ -946,25 +946,28 @@ export default function App() {
                       ))}
                     </div>
 
-                    <div className="flex-1 flex items-end gap-2 pl-9 h-full pb-6 relative">
+                    <div className={`flex-1 flex items-end pl-9 h-full pb-6 relative ${barData.length > 14 ? "gap-1" : "gap-2"}`}>
                       {barData.map((d, i) => {
                         const heightPct = d.value > 0 ? Math.max((d.value / maxBar) * 100, 6) : 0;
                         const isHovered = hoveredBar === i;
+                        const isDense = barData.length > 14;
+                        const showTick =
+                          !isDense || i === 0 || i === barData.length - 1 || (barData.length - 1 - i) % 5 === 0;
                         return (
                           <div
                             key={i}
-                            className="flex-1 flex flex-col items-center gap-1.5 h-full justify-end"
+                            className="flex-1 min-w-0 flex flex-col items-center gap-1.5 h-full justify-end"
                             onMouseEnter={() => d.value > 0 && setHoveredBar(i)}
                             onMouseLeave={() => setHoveredBar(null)}
                           >
                             {isHovered && d.value > 0 && (
                               <div className="absolute -top-7 bg-gray-800/95 border border-white/10 text-gray-100 text-[10px] font-medium px-2.5 py-1 rounded-lg whitespace-nowrap shadow-xl z-10 pointer-events-none tabular-nums">
-                                {d.label}：{d.value} 次
+                                {d.range || d.label}：{d.value} 次
                               </div>
                             )}
-                            <div className="w-full max-w-[34px] relative" style={{ height: `${heightPct}%` }}>
+                            <div className={`w-full relative ${isDense ? "max-w-[16px]" : "max-w-[34px]"}`} style={{ height: `${heightPct}%` }}>
                               <div
-                                className={`absolute inset-0 rounded-t-lg transition-all duration-150 ${
+                                className={`absolute inset-0 transition-all duration-150 ${isDense ? "rounded-t-sm" : "rounded-t-lg"} ${
                                   d.value === 0
                                     ? "bg-transparent"
                                     : isHovered
@@ -973,8 +976,8 @@ export default function App() {
                                 }`}
                               />
                             </div>
-                            <span className="text-[9px] text-gray-500 tabular-nums leading-none whitespace-nowrap">
-                              {d.label}
+                            <span className="h-3 text-[9px] text-gray-500 tabular-nums leading-none whitespace-nowrap">
+                              {showTick ? d.label : ""}
                             </span>
                           </div>
                         );

@@ -256,6 +256,7 @@ func main() {
 		} else {
 			log.SetOutput(&logRingWriter{underlying: os.Stderr})
 		}
+		log.Printf("--- Session start: %s v%s (pid=%d) ---\n", appName, appVersion, os.Getpid())
 
 		go backgroundMaintainer()
 
@@ -299,10 +300,14 @@ func main() {
 	} else {
 		log.SetOutput(&logRingWriter{underlying: io.Discard})
 	}
+	log.Printf("--- Session start: %s v%s (pid=%d) ---\n", appName, appVersion, os.Getpid())
 	runDesktopGUI()
 }
 
-// openLogFile opens (or truncates) the debug log file in overwrite mode.
+const maxDebugLogBytes int64 = 2 << 20 // 2 MiB
+
+// openLogFile opens the debug log file in append mode (rotating to debug.log.old
+// when exceeding maxDebugLogBytes) so prior sessions remain available for diagnosis.
 // Log output is written to logFile and os.Stderr, keeping os.Stdout clean for MCP JSON-RPC.
 func openLogFile() *os.File {
 	var candidates []string
@@ -313,12 +318,22 @@ func openLogFile() *os.File {
 		candidates = append(candidates, filepath.Join(cwd, "debug.log"))
 	}
 	candidates = append(candidates, filepath.Join(os.TempDir(), "wos_mcp_go_debug.log"))
+	return openLogFileAt(candidates, maxDebugLogBytes)
+}
 
+func openLogFileAt(candidates []string, maxBytes int64) *os.File {
 	for _, p := range candidates {
 		if dir := filepath.Dir(p); dir != "" {
 			_ = os.MkdirAll(dir, 0755)
 		}
-		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+		if maxBytes > 0 {
+			if fi, err := os.Stat(p); err == nil && fi.Size() >= maxBytes {
+				oldPath := p + ".old"
+				_ = os.Remove(oldPath)
+				_ = os.Rename(p, oldPath)
+			}
+		}
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err == nil {
 			return f
 		}

@@ -21,7 +21,7 @@ import (
 const (
 	appName       = "njfu wos"
 	mcpServerName = "njfu-wos"
-	appVersion    = "1.3.1"
+	appVersion    = "1.3.2"
 	maxRPCBodyLen = 4 << 20 // 4 MiB
 )
 
