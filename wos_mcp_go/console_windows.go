@@ -3,14 +3,18 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"syscall"
+	"unsafe"
 )
 
 var (
-	kernel32dll     = syscall.NewLazyDLL("kernel32.dll")
-	procFreeConsole = kernel32dll.NewProc("FreeConsole")
+	kernel32dll       = syscall.NewLazyDLL("kernel32.dll")
+	procFreeConsole   = kernel32dll.NewProc("FreeConsole")
+	shell32dll        = syscall.NewLazyDLL("shell32.dll")
+	procShellExecuteW = shell32dll.NewProc("ShellExecuteW")
 )
 
 // isStdinPiped returns true if standard input is a pipe or regular file
@@ -38,4 +42,31 @@ func detachConsole() {
 		return
 	}
 	log.Println("[Main] Console detached — running silently in background.")
+}
+
+// openLocalPathWithOS invokes ShellExecuteW directly on Windows so local file
+// and folder paths containing Unicode, spaces, '#', or '%' open reliably without
+// going through rundll32 / url.dll URL protocol parsing.
+func openLocalPathWithOS(target string) error {
+	verbPtr, err := syscall.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	filePtr, err := syscall.UTF16PtrFromString(target)
+	if err != nil {
+		return err
+	}
+	const swShowNormal = 1
+	r, _, callErr := procShellExecuteW.Call(
+		0,
+		uintptr(unsafe.Pointer(verbPtr)),
+		uintptr(unsafe.Pointer(filePtr)),
+		0,
+		0,
+		uintptr(swShowNormal),
+	)
+	if r <= 32 {
+		return fmt.Errorf("ShellExecuteW failed (code %d): %v", r, callErr)
+	}
+	return nil
 }

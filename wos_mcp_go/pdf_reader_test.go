@@ -320,3 +320,52 @@ func TestConfigPreservesReadingPolicy(t *testing.T) {
 		t.Fatalf("configuration lost: %s", data)
 	}
 }
+
+func TestConfigEncryptsPasswordAtRestAndRestrictsLocalPDF(t *testing.T) {
+	root := paperTestEnvironment(t)
+	oldKeyPath := KeyPath
+	KeyPath = filepath.Join(root, "config.key")
+	t.Cleanup(func() { KeyPath = oldKeyPath })
+
+	cfg := Config{"username": "20230001", "password": "MySecretPassword!"}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig failed: %v", err)
+	}
+	raw, err := os.ReadFile(ConfigPath)
+	if err != nil {
+		t.Fatalf("read config failed: %v", err)
+	}
+	if strings.Contains(string(raw), "MySecretPassword!") || strings.Contains(string(raw), `"password"`) {
+		t.Fatalf("plaintext password must not be persisted on disk: %s", string(raw))
+	}
+	if !strings.Contains(string(raw), `"password_enc"`) {
+		t.Fatalf("expected encrypted password_enc in config.json: %s", string(raw))
+	}
+	user, pwd := GetCredentials(LoadConfig())
+	if user != "20230001" || pwd != "MySecretPassword!" {
+		t.Fatalf("decrypted credentials mismatch: user=%q pwd=%q", user, pwd)
+	}
+
+	// Verify UNC/SMB remote paths are always rejected.
+	for _, unc := range []string{`\\evil.example\share\a.pdf`, `//evil.example/share/a.pdf`, `file://evil.example/share/a.pdf`, `\\.\C:\paper.pdf`} {
+		if _, err := resolvePaperPath(unc); err == nil {
+			t.Errorf("UNC/remote path must be blocked: %s", unc)
+		}
+	}
+
+	// Verify restrict_local_pdf blocks external PDFs even in local mode.
+	extPDF := filepath.Join(root, "outside.pdf")
+	writeFixture(t, extPDF, "外部正文")
+	if err := SaveConfig(Config{"listen_public": false, "restrict_local_pdf": true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPaper(context.Background(), extPDF, ReadOptions{}); err == nil {
+		t.Fatal("restrict_local_pdf=true must block PDF outside download sandbox when local_pdf_roots is empty")
+	}
+	if err := SaveConfig(Config{"listen_public": false, "restrict_local_pdf": true, "local_pdf_roots": []string{root}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPaper(context.Background(), extPDF, ReadOptions{}); err != nil {
+		t.Fatalf("whitelisted root should be allowed: %v", err)
+	}
+}

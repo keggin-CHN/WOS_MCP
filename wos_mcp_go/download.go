@@ -19,10 +19,66 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
+func safeDownloadDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	cleanHost := strings.Trim(strings.ToLower(host), "[]")
+	if cleanHost == "localhost" || strings.HasSuffix(cleanHost, ".localhost") || cleanHost == "metadata.google.internal" {
+		return nil, fmt.Errorf("blocked download target host: %s", cleanHost)
+	}
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	if ip := net.ParseIP(cleanHost); ip != nil {
+		if isBlockedDownloadIP(ip) {
+			return nil, fmt.Errorf("blocked private or loopback IP: %s", ip)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, cleanHost)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("host %s resolved to no addresses", cleanHost)
+	}
+	var allowed []net.IP
+	for _, a := range addrs {
+		if isBlockedDownloadIP(a.IP) {
+			return nil, fmt.Errorf("host %s resolved to blocked IP %s", cleanHost, a.IP)
+		}
+		allowed = append(allowed, a.IP)
+	}
+	var lastErr error
+	for _, ip := range allowed {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func escapeDOIPath(doi string) string {
+	parts := strings.Split(doi, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.Join(parts, "/")
+}
+
 var (
 	validateDownloadURL  = validateExternalDownloadURL
 	literatureHTTPClient = &http.Client{
 		Timeout: 90 * time.Second,
+		Transport: &http.Transport{
+			DialContext:           safeDownloadDialContext,
+			MaxIdleConns:          16,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("stopped after 10 redirects")
@@ -41,8 +97,20 @@ func isBlockedDownloadIP(ip net.IP) bool {
 		ip.IsInterfaceLocalMulticast() {
 		return true
 	}
-	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-		return true // Carrier-grade NAT 100.64.0.0/10
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 0 || ip4[0] >= 240 {
+			return true // 0.0.0.0/8 ("this network") and 240.0.0.0/4 (reserved/broadcast)
+		}
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true // Carrier-grade NAT 100.64.0.0/10
+		}
+	}
+	// Block NAT64 well-known prefix 64:ff9b::/96 (can embed private/loopback IPv4).
+	if len(ip) == net.IPv6len && ip.To4() == nil &&
+		ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b &&
+		ip[4] == 0 && ip[5] == 0 && ip[6] == 0 && ip[7] == 0 &&
+		ip[8] == 0 && ip[9] == 0 && ip[10] == 0 && ip[11] == 0 {
+		return true
 	}
 	return false
 }
@@ -77,6 +145,22 @@ func validateExternalDownloadURL(ctx context.Context, rawURL string) error {
 	return nil
 }
 
+func extractToolResultText(res *mcp.CallToolResult) string {
+	if res == nil {
+		return ""
+	}
+	var parts []string
+	for _, c := range res.Content {
+		if tc, ok := c.(mcp.TextContent); ok && strings.TrimSpace(tc.Text) != "" {
+			parts = append(parts, strings.TrimSpace(tc.Text))
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n")
+	}
+	return fmt.Sprintf("%v", res.Content)
+}
+
 func isCNKIURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
@@ -97,6 +181,23 @@ func normalizeDOI(raw string) string {
 	return value
 }
 
+func isValidDOI(doi string) bool {
+	if !strings.HasPrefix(doi, "10.") || !strings.Contains(doi, "/") {
+		return false
+	}
+	for _, r := range doi {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(doi, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 func downloadLiteratureHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args, ok := request.Params.Arguments.(map[string]any)
 	if !ok {
@@ -111,9 +212,13 @@ func downloadLiteratureHandler(ctx context.Context, request mcp.CallToolRequest)
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	identifier := ""
+	explicitDOI := false
 	for _, key := range []string{"doi_or_wosid", "doi", "url", "title", "query"} {
 		if value, ok := args[key].(string); ok && strings.TrimSpace(value) != "" {
 			identifier = strings.TrimSpace(value)
+			if key == "doi" {
+				explicitDOI = true
+			}
 			break
 		}
 	}
@@ -121,10 +226,15 @@ func downloadLiteratureHandler(ctx context.Context, request mcp.CallToolRequest)
 		return mcp.NewToolResultError("请提供 DOI、WoS ID、知网标题/关键词或 PDF URL"), nil
 	}
 	normalized := normalizeDOI(identifier)
-	isDOI := strings.HasPrefix(normalized, "10.") && strings.Contains(normalized, "/")
+	isDOI := isValidDOI(normalized)
+	if explicitDOI && !isDOI {
+		return mcp.NewToolResultError(fmt.Sprintf("无效的 DOI 格式: %q", identifier)), nil
+	}
 	u, _ := url.Parse(identifier)
 	isURL := u != nil && (u.Scheme == "http" || u.Scheme == "https")
-	if isCNKIURL(identifier) || (!isDOI && !isURL && !strings.HasPrefix(identifier, "WOS:") && !strings.Contains(identifier, "://")) {
+	upperID := strings.ToUpper(identifier)
+	isWosIDPrefix := strings.HasPrefix(upperID, "WOS:")
+	if isCNKIURL(identifier) || (!isDOI && !isURL && !isWosIDPrefix && !strings.Contains(identifier, "://")) {
 		cnkiArgs := make(map[string]any, len(args))
 		for key, value := range args {
 			cnkiArgs[key] = value
@@ -148,12 +258,15 @@ func downloadLiteratureHandler(ctx context.Context, request mcp.CallToolRequest)
 	}
 	doi := normalized
 	if !isDOI {
-		if !wosIDRe.MatchString(identifier) {
+		if !wosIDRe.MatchString(upperID) {
 			return mcp.NewToolResultError("无法识别文献标识；使用 DOI、WOS: ID、知网标题或 HTTP(S) PDF URL"), nil
 		}
-		doi, err = resolveWOSDOI(ctx, identifier)
+		doi, err = resolveWOSDOI(ctx, upperID)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if !isValidDOI(doi) {
+			return mcp.NewToolResultError(fmt.Sprintf("WoS 返回的 DOI 格式无效: %q", doi)), nil
 		}
 	}
 	email := strings.TrimSpace(os.Getenv("UNPAYWALL_EMAIL"))
@@ -164,7 +277,7 @@ func downloadLiteratureHandler(ctx context.Context, request mcp.CallToolRequest)
 	if err != nil || address.Address != email {
 		return mcp.NewToolResultError("DOI 下载需要 Unpaywall 联系邮箱。请在 config.json 配置 unpaywall_email，或设置 UNPAYWALL_EMAIL；也可直接提供 PDF url。"), nil
 	}
-	apiURL := "https://api.unpaywall.org/v2/" + url.PathEscape(doi) + "?email=" + url.QueryEscape(email)
+	apiURL := "https://api.unpaywall.org/v2/" + escapeDOIPath(doi) + "?email=" + url.QueryEscape(email)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -192,12 +305,17 @@ func downloadLiteratureHandler(ctx context.Context, request mcp.CallToolRequest)
 	locations := append([]location{data.Best}, data.Locations...)
 	seen := map[string]bool{}
 	var failures []string
+	customTitle, _ := args["title"].(string)
+	customTitle = strings.TrimSpace(customTitle)
 	for _, loc := range locations {
 		if loc.PDF == "" || seen[loc.PDF] {
 			continue
 		}
 		seen[loc.PDF] = true
-		name := data.Title
+		name := customTitle
+		if name == "" {
+			name = data.Title
+		}
 		if name == "" {
 			name = doi
 		}
@@ -209,7 +327,12 @@ func downloadLiteratureHandler(ctx context.Context, request mcp.CallToolRequest)
 			}
 			continue
 		}
-		paper.DOI, paper.Title = doi, data.Title
+		paper.DOI = doi
+		if data.Title != "" {
+			paper.Title = data.Title
+		} else {
+			paper.Title = customTitle
+		}
 		return downloadedPaperResult(ctx, paper, extract, maxChars), nil
 	}
 	if len(failures) > 0 {
@@ -226,7 +349,7 @@ func resolveWOSDOI(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	if result.IsError {
-		return "", fmt.Errorf("WoS DOI 查询失败: %v", result.Content)
+		return "", fmt.Errorf("WoS DOI 查询失败: %s", extractToolResultText(result))
 	}
 	metadata, ok := result.StructuredContent.(map[string]any)
 	if !ok {
@@ -282,7 +405,8 @@ func savePDFResponse(resp *http.Response, subfolder, name string) (DownloadedPap
 	if err != nil && err != io.EOF {
 		return DownloadedPaper{}, err
 	}
-	if !bytes.HasPrefix(bytes.TrimSpace(header), []byte("%PDF-")) {
+	trimmedHeader := bytes.TrimSpace(bytes.TrimPrefix(header, []byte{0xef, 0xbb, 0xbf}))
+	if !bytes.HasPrefix(trimmedHeader, []byte("%PDF-")) {
 		return DownloadedPaper{}, fmt.Errorf("response is not PDF data (possibly an HTML login page, CAJ, or an access denial)")
 	}
 	if name == "" {
@@ -290,14 +414,17 @@ func savePDFResponse(resp *http.Response, subfolder, name string) (DownloadedPap
 	}
 	name = sanitizeFilename(name)
 	if ext := filepath.Ext(name); strings.EqualFold(ext, ".pdf") || strings.EqualFold(ext, ".caj") {
-		name = strings.TrimSuffix(name, ext)
+		name = strings.Trim(strings.TrimSuffix(name, ext), ". ")
 	}
 	if name == "" {
 		name = "paper"
 	}
 	stem := []rune(name)
 	if len(stem) > 80 {
-		stem = stem[:80]
+		stem = []rune(strings.Trim(string(stem[:80]), ". "))
+	}
+	if len(stem) == 0 {
+		stem = []rune("paper")
 	}
 	relFolder, absFolder, err := EnsureSandboxFolder(subfolder)
 	if err != nil {

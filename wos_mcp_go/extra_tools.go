@@ -58,12 +58,6 @@ func exportWosPapersHandler(ctx context.Context, request mcp.CallToolRequest) (*
 
 	log.Printf("[MCP] export_wos_papers called: query=%q, limit=%d, format=%s\n", sanitizedQuery, limit, format)
 
-	sid, cookies, err := ensureWosSession()
-	if err != nil {
-		log.Printf("[MCP Error] export_wos_papers ensureWosSession failed: %v\n", err)
-		return mcp.NewToolResultText(fmt.Sprintf("Error ensuring session: %v", err)), nil
-	}
-
 	rowText := fmt.Sprintf("TS=(%s)", sanitizedQuery)
 	if yearRange != "" {
 		rowText += fmt.Sprintf(" AND PY=(%s)", yearRange)
@@ -107,28 +101,254 @@ func exportWosPapersHandler(ctx context.Context, request mcp.CallToolRequest) (*
 		"eventMode": nil,
 	}
 
-	url := fmt.Sprintf("https://www.webofscience.com/api/wosnx/core/runQuerySearch?SID=%s", sid)
 	dataBytes, _ := json.Marshal(payload)
-	req, _ := http.NewRequest("POST", url, bytes.NewBuffer(dataBytes))
-	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Origin", "https://www.webofscience.com")
-	req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
-	req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
-	addWosCookies(req, cookies)
+	var bodyBytes []byte
+	for attempt := 0; attempt < 2; attempt++ {
+		sid, cookies, err := ensureWosSession()
+		if err != nil {
+			log.Printf("[MCP Error] export_wos_papers ensureWosSession failed: %v\n", err)
+			return mcp.NewToolResultError(fmt.Sprintf("Error ensuring session: %v", err)), nil
+		}
 
-	httpClient := &http.Client{Timeout: 20 * time.Second, Transport: newUTLSTransport()}
-	respWos, err := httpClient.Do(req)
+		reqURL := fmt.Sprintf("https://www.webofscience.com/api/wosnx/core/runQuerySearch?SID=%s", sid)
+		req, err := http.NewRequestWithContext(ctx, "POST", reqURL, bytes.NewBuffer(dataBytes))
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		req.Header.Set("User-Agent", userAgent)
+		req.Header.Set("Origin", "https://www.webofscience.com")
+		req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
+		req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
+		addWosCookies(req, cookies)
+
+		httpClient := &http.Client{Timeout: 20 * time.Second, Transport: newUTLSTransport()}
+		respWos, err := httpClient.Do(req)
+		if err != nil {
+			httpClient.CloseIdleConnections()
+			return mcp.NewToolResultError(fmt.Sprintf("Error from Web of Science: %v", err)), nil
+		}
+		bodyBytes, err = io.ReadAll(io.LimitReader(respWos.Body, 16<<20))
+		respWos.Body.Close()
+		httpClient.CloseIdleConnections()
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		expired := respWos.StatusCode == http.StatusUnauthorized || respWos.StatusCode == http.StatusForbidden ||
+			strings.Contains(string(bodyBytes), "Server.sessionExpired")
+		if expired {
+			invalidateWosSID()
+			if attempt == 0 {
+				continue
+			}
+			return mcp.NewToolResultError(fmt.Sprintf("WoS export failed (HTTP %d, session expired)", respWos.StatusCode)), nil
+		}
+		if respWos.StatusCode != http.StatusOK {
+			return mcp.NewToolResultError(fmt.Sprintf("WoS export failed (HTTP %d)", respWos.StatusCode)), nil
+		}
+		break
+	}
+
+	parsedData, parseErr := parseWosResponse(bodyBytes)
+	if parseErr != nil {
+		return mcp.NewToolResultError("failed to parse WOS export response"), nil
+	}
+	var recordsData map[string]interface{}
+	for _, item := range parsedData {
+		if key, ok := item["key"].(string); ok && key == "records" {
+			if pl, ok := item["payload"].(map[string]interface{}); ok {
+				recordsData = pl
+			}
+		}
+	}
+	var records []exportPaperRecord
+	for _, k := range sortWosRecordKeys(recordsData) {
+		rec, ok := recordsData[k].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		title := ""
+		if titles, ok := rec["titles"].(map[string]interface{}); ok {
+			if item, ok := titles["item"].(map[string]interface{}); ok {
+				if en, ok := item["en"].([]interface{}); ok && len(en) > 0 {
+					if enM, ok := en[0].(map[string]interface{}); ok {
+						title, _ = enM["title"].(string)
+					}
+				}
+			}
+		}
+		var authors []string
+		if names, ok := rec["names"].(map[string]interface{}); ok {
+			if author, ok := names["author"].(map[string]interface{}); ok {
+				if en, ok := author["en"].([]interface{}); ok {
+					for _, aI := range en {
+						if aM, ok := aI.(map[string]interface{}); ok {
+							if wosStd, _ := aM["wos_standard"].(string); wosStd != "" {
+								authors = append(authors, wosStd)
+							}
+						}
+					}
+				}
+			}
+		}
+		source := ""
+		if titles, ok := rec["titles"].(map[string]interface{}); ok {
+			if src, ok := titles["source"].(map[string]interface{}); ok {
+				if en, ok := src["en"].([]interface{}); ok && len(en) > 0 {
+					if enM, ok := en[0].(map[string]interface{}); ok {
+						source, _ = enM["title"].(string)
+					}
+				}
+			}
+		}
+		year := ""
+		if pub, ok := rec["pub_info"].(map[string]interface{}); ok {
+			if y, ok := pub["pubyear"].(float64); ok {
+				year = fmt.Sprintf("%.0f", y)
+			} else if yStr, ok := pub["pubyear"].(string); ok {
+				year = yStr
+			}
+		}
+		doi, _ := rec["doi"].(string)
+		wosID, _ := rec["colluid"].(string)
+		records = append(records, exportPaperRecord{
+			Title:   title,
+			Authors: strings.Join(authors, "; "),
+			Source:  source,
+			Year:    year,
+			DOI:     doi,
+			ID:      wosID,
+		})
+	}
+	if len(records) == 0 {
+		return mcp.NewToolResultText("No matching WoS records found to export."), nil
+	}
+	formatted, err := formatExportRecords(records, format)
 	if err != nil {
-		return mcp.NewToolResultText(fmt.Sprintf("Error from Web of Science: %v", err)), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
-	defer respWos.Body.Close()
-	bodyBytes, _ := io.ReadAll(io.LimitReader(respWos.Body, 16<<20))
+	return mcp.NewToolResultText(formatted), nil
+}
 
-	respStr := string(bodyBytes)
-	if len(respStr) > 8000 {
-		respStr = respStr[:8000] + "..."
+type exportPaperRecord struct {
+	Title   string `json:"title"`
+	Authors string `json:"authors"`
+	Source  string `json:"source"`
+	Year    string `json:"year"`
+	Date    string `json:"date,omitempty"`
+	DOI     string `json:"doi,omitempty"`
+	URL     string `json:"url,omitempty"`
+	ID      string `json:"wos_id,omitempty"`
+}
+
+func cleanSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+}
+
+func escapeBibTeXValue(s string) string {
+	s = cleanSingleLine(s)
+	s = strings.ReplaceAll(s, "{", `\{`)
+	s = strings.ReplaceAll(s, "}", `\}`)
+	return s
+}
+
+func csvEscape(s string) string {
+	if strings.ContainsAny(s, ",\"\r\n") {
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 	}
-	return mcp.NewToolResultText(fmt.Sprintf("Export format %s requested.\n\nRaw WOS API Response:\n%s", format, respStr)), nil
+	return s
+}
+
+func formatExportRecords(records []exportPaperRecord, format string) (string, error) {
+	f := strings.ToLower(strings.TrimSpace(format))
+	if f == "" {
+		f = "bibtex"
+	}
+	var out strings.Builder
+	switch f {
+	case "bibtex", "bib":
+		for i, r := range records {
+			yr := cleanSingleLine(r.Year)
+			if yr == "" && len(r.Date) >= 4 {
+				yr = cleanSingleLine(r.Date[:4])
+			}
+			key := fmt.Sprintf("paper%d_%s", i+1, yr)
+			if yr == "" {
+				key = fmt.Sprintf("paper%d", i+1)
+			}
+			authors := strings.ReplaceAll(escapeBibTeXValue(r.Authors), "; ", " and ")
+			fmt.Fprintf(&out, "@article{%s,\n", key)
+			fmt.Fprintf(&out, "  title = {%s},\n", escapeBibTeXValue(r.Title))
+			if authors != "" {
+				fmt.Fprintf(&out, "  author = {%s},\n", authors)
+			}
+			if r.Source != "" {
+				fmt.Fprintf(&out, "  journal = {%s},\n", escapeBibTeXValue(r.Source))
+			}
+			if yr != "" {
+				fmt.Fprintf(&out, "  year = {%s},\n", escapeBibTeXValue(yr))
+			}
+			if r.DOI != "" {
+				fmt.Fprintf(&out, "  doi = {%s},\n", escapeBibTeXValue(r.DOI))
+			}
+			if r.URL != "" {
+				fmt.Fprintf(&out, "  url = {%s},\n", escapeBibTeXValue(r.URL))
+			}
+			out.WriteString("}\n\n")
+		}
+		return strings.TrimSpace(out.String()), nil
+	case "ris":
+		for _, r := range records {
+			yr := cleanSingleLine(r.Year)
+			if yr == "" && len(r.Date) >= 4 {
+				yr = cleanSingleLine(r.Date[:4])
+			}
+			out.WriteString("TY  - JOUR\n")
+			if t := cleanSingleLine(r.Title); t != "" {
+				fmt.Fprintf(&out, "TI  - %s\n", t)
+			}
+			for _, a := range strings.Split(r.Authors, ";") {
+				if a = cleanSingleLine(a); a != "" {
+					fmt.Fprintf(&out, "AU  - %s\n", a)
+				}
+			}
+			if s := cleanSingleLine(r.Source); s != "" {
+				fmt.Fprintf(&out, "JO  - %s\n", s)
+			}
+			if yr != "" {
+				fmt.Fprintf(&out, "PY  - %s\n", yr)
+			}
+			if d := cleanSingleLine(r.DOI); d != "" {
+				fmt.Fprintf(&out, "DO  - %s\n", d)
+			}
+			if u := cleanSingleLine(r.URL); u != "" {
+				fmt.Fprintf(&out, "UR  - %s\n", u)
+			}
+			out.WriteString("ER  -\n\n")
+		}
+		return strings.TrimSpace(out.String()), nil
+	case "csv":
+		out.WriteString("Title,Authors,Source,Year,DOI,URL\n")
+		for _, r := range records {
+			yr := strings.TrimSpace(r.Year)
+			if yr == "" {
+				yr = r.Date
+			}
+			fmt.Fprintf(&out, "%s,%s,%s,%s,%s,%s\n",
+				csvEscape(r.Title), csvEscape(r.Authors), csvEscape(r.Source),
+				csvEscape(yr), csvEscape(r.DOI), csvEscape(r.URL))
+		}
+		return strings.TrimSpace(out.String()), nil
+	case "json":
+		b, err := json.MarshalIndent(records, "", "  ")
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	default:
+		return "", fmt.Errorf("unsupported export format %q (supported: bibtex, ris, csv, json)", format)
+	}
 }
 
 // getCnkiPaperDetailHandler fetches article details via search (avoids clickWord captcha on abstract page).
@@ -146,9 +366,9 @@ func getCnkiPaperDetailHandler(ctx context.Context, request mcp.CallToolRequest)
 		return mcp.NewToolResultError("url 必须是知网 HTTP(S) 文献详情页链接"), nil
 	}
 
-	client := NewCnkiClient()
+	client := cnkiClient
 	if err := client.ensureSession(); err != nil {
-		return mcp.NewToolResultText(fmt.Sprintf("Session error: %v", err)), nil
+		return mcp.NewToolResultError(fmt.Sprintf("Session error: %v", err)), nil
 	}
 
 	// If a title was provided directly, use it
@@ -159,7 +379,7 @@ func getCnkiPaperDetailHandler(ctx context.Context, request mcp.CallToolRequest)
 	bodyStr, err := client.FetchDetailPageHTML(urlStr)
 	if err != nil {
 		// Can't access abstract page directly - inform user to provide title
-		return mcp.NewToolResultText(
+		return mcp.NewToolResultError(
 			fmt.Sprintf("获取详情页失败或受验证码保护: %v\n"+
 				"建议：请在调用 get_cnki_paper_detail 时额外传入 title 参数（文章标题），"+
 				"或使用 search_cnki 工具按标题搜索以获取摘要。\n"+
@@ -169,7 +389,7 @@ func getCnkiPaperDetailHandler(ctx context.Context, request mcp.CallToolRequest)
 
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(bodyStr))
 	if err != nil {
-		return mcp.NewToolResultText(fmt.Sprintf("Failed to parse HTML: %v", err)), nil
+		return mcp.NewToolResultError(fmt.Sprintf("Failed to parse HTML: %v", err)), nil
 	}
 
 	title := "Unknown Title"
@@ -233,15 +453,29 @@ func searchAndReturnDetail(client *CnkiClient, title, originalURL string) (*mcp.
 	// sess is the session used for fetches; it is swapped to a fresh client's
 	// session after a re-login.
 	sess := client.session
+	var ownedClients []*CnkiClient
+	defer func() {
+		for _, oc := range ownedClients {
+			if oc != nil && oc.session != nil {
+				oc.session.CloseIdleConnections()
+			}
+		}
+	}()
 
 	// fetchAbstract does one serialized detail-page GET and returns the abstract
 	// text ("" if the page was blocked or carried no abstract) plus whether the
-	// page was actually accessible (200, not redirected to verify/home).
+	// page was actually accessible (200, not redirected to verify/home or login).
 	fetchAbstract := func(u string) (abstract string, accessible bool) {
+		if !isCNKIURL(u) {
+			return "", false
+		}
 		var b, fu string
 		var ok bool
 		serializedDetailFetch(func() {
-			req, _ := http.NewRequest("GET", u, nil)
+			req, errReq := http.NewRequest("GET", u, nil)
+			if errReq != nil {
+				return
+			}
 			req.Header.Set("User-Agent", userAgent)
 			req.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
 			req.Header.Set("Referer", "https://kns.cnki.net/kns8s/defaultresult/index")
@@ -250,9 +484,13 @@ func searchAndReturnDetail(client *CnkiClient, title, originalURL string) (*mcp.
 				return
 			}
 			defer resp.Body.Close()
-			raw, _ := io.ReadAll(resp.Body)
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 			b, fu = string(raw), resp.Request.URL.String()
-			ok = resp.StatusCode == 200 && !strings.Contains(fu, "verify/home")
+			fuLower := strings.ToLower(fu)
+			ok = resp.StatusCode == 200 &&
+				!strings.Contains(fuLower, "verify/home") &&
+				!strings.Contains(fuLower, "login.cnki.net") &&
+				!strings.Contains(fuLower, "/login")
 		})
 		if !ok {
 			return "", false
@@ -290,11 +528,12 @@ func searchAndReturnDetail(client *CnkiClient, title, originalURL string) (*mcp.
 			if accessible {
 				// Page loaded but had no abstract -> not a detail page. Re-search
 				// for a fresh URL; re-login would not help here.
-				log.Printf("CNKI title-path: page loaded without abstract (%s), re-searching\n", result.URL)
+				log.Printf("CNKI title-path: page loaded without abstract (%s), re-searching\n", redactURLForLog(result.URL))
 			} else {
-				// verify/home -> session flagged by frequency control. A fresh
+				// verify/home or login -> session flagged/expired. A fresh
 				// LID via re-login is the most likely fix (handoff §4.1).
 				if fresh, err := reloginFresh(); err == nil {
+					ownedClients = append(ownedClients, fresh)
 					client, sess = fresh, fresh.session
 					log.Println("CNKI title-path: re-logged in, retrying with fresh LID")
 				} else {
@@ -308,9 +547,9 @@ func searchAndReturnDetail(client *CnkiClient, title, originalURL string) (*mcp.
 
 	if result == nil {
 		if lastErr != nil {
-			return mcp.NewToolResultText(fmt.Sprintf("搜索失败: %v", lastErr)), nil
+			return mcp.NewToolResultError(fmt.Sprintf("搜索失败: %v", lastErr)), nil
 		}
-		return mcp.NewToolResultText("搜索失败: 未找到匹配文章"), nil
+		return mcp.NewToolResultError("搜索失败: 未找到匹配文章"), nil
 	}
 
 	out := fmt.Sprintf("## %s\n", result.Title)
@@ -336,8 +575,8 @@ func searchCnkiHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.C
 		return mcp.NewToolResultError("invalid arguments"), nil
 	}
 	query, ok := args["query"].(string)
-	if !ok || query == "" {
-		return mcp.NewToolResultText("Error: query is required"), nil
+	if !ok || strings.TrimSpace(query) == "" {
+		return mcp.NewToolResultError("Error: query is required"), nil
 	}
 	searchType := "主题"
 	if st, ok := args["search_type"].(string); ok && st != "" {
@@ -353,21 +592,21 @@ func searchCnkiHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.C
 	}
 
 	startedAt := time.Now()
-	client := NewCnkiClient()
+	client := cnkiClient
 	var res CnkiSearchPage
 	if _, hasPage := args["page"]; !hasPage && limit > 50 {
-		items, e := client.Search(query, searchType, limit)
+		var e error
+		res, e = client.SearchMultiPage(query, searchType, limit)
 		if e != nil {
 			RecordActivity("search", "cnki", "MCP CNKI 检索失败", query, time.Since(startedAt).Milliseconds(), "error")
-			return mcp.NewToolResultText(fmt.Sprintf("Search failed: %v", e)), nil
+			return mcp.NewToolResultError(fmt.Sprintf("Search failed: %v", e)), nil
 		}
-		res = CnkiSearchPage{Results: items, Total: len(items), Page: 1, PageSize: limit, HasMore: false}
 	} else {
 		var e error
 		res, e = client.SearchPage(query, searchType, page, limit)
 		if e != nil {
 			RecordActivity("search", "cnki", "MCP CNKI 检索失败", query, time.Since(startedAt).Milliseconds(), "error")
-			return mcp.NewToolResultText(fmt.Sprintf("Search failed: %v", e)), nil
+			return mcp.NewToolResultError(fmt.Sprintf("Search failed: %v", e)), nil
 		}
 	}
 	results := res.Results
@@ -395,11 +634,24 @@ func searchCnkiHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.C
 		if r.DOI != "" {
 			fmt.Fprintf(&out, "    DOI: %s\n", r.DOI)
 		}
-		fmt.Fprintf(&out, "    URL: %s\n\n", r.URL)
-		next = append(next, ToolCall{"download_cnki_paper", map[string]any{"url": r.URL, "title": r.Title}})
+		if r.URL != "" {
+			fmt.Fprintf(&out, "    URL: %s\n\n", r.URL)
+			next = append(next, ToolCall{"download_cnki_paper", map[string]any{"url": r.URL, "title": r.Title}})
+		} else {
+			out.WriteString("\n")
+			next = append(next, ToolCall{"download_cnki_paper", map[string]any{"title": r.Title}})
+		}
 	}
 	if res.HasMore {
-		next = append(next, ToolCall{"search_cnki", map[string]any{"query": query, "search_type": searchType, "page": res.Page + 1, "limit": res.PageSize}})
+		nextPage := res.Page + 1
+		if res.NextPage > 0 {
+			nextPage = res.NextPage
+		}
+		nextLimit := res.PageSize
+		if res.NextPageSize > 0 {
+			nextLimit = res.NextPageSize
+		}
+		next = append(next, ToolCall{"search_cnki", map[string]any{"query": query, "search_type": searchType, "page": nextPage, "limit": nextLimit}})
 	}
 	RecordActivity("search", "cnki", "MCP CNKI 检索: "+query, fmt.Sprintf("第 %d 页返回 %d 条（共 %d 条）", res.Page, len(results), res.Total), time.Since(startedAt).Milliseconds(), "ok")
 	return metadataResult(out.String(), next...), nil
@@ -415,6 +667,9 @@ func formatCitationHandler(ctx context.Context, request mcp.CallToolRequest) (*m
 	authors, _ := args["authors"].(string)
 	source, _ := args["source"].(string)
 	year, _ := args["year"].(string)
+	if strings.TrimSpace(title) == "" {
+		return mcp.NewToolResultError("title is required"), nil
+	}
 
 	return mcp.NewToolResultText(fmt.Sprintf("[%d] %s. %s[J]. %s, %s.", 1, authors, title, source, year)), nil
 }
@@ -426,7 +681,30 @@ func exportCnkiPapersHandler(ctx context.Context, request mcp.CallToolRequest) (
 		return mcp.NewToolResultError("invalid arguments"), nil
 	}
 	papersJson, _ := args["papers_json"].(string)
-	return mcp.NewToolResultText(fmt.Sprintf("Exported:\n%s", papersJson)), nil
+	format, _ := args["format"].(string)
+	if strings.TrimSpace(papersJson) == "" {
+		return mcp.NewToolResultError("papers_json is required"), nil
+	}
+	if len(papersJson) > maxRPCBodyLen {
+		return mcp.NewToolResultError("papers_json exceeds maximum allowed size (4 MiB)"), nil
+	}
+	papersJson = strings.TrimPrefix(papersJson, "\xef\xbb\xbf")
+	var records []exportPaperRecord
+	if err := json.Unmarshal([]byte(papersJson), &records); err != nil {
+		var single exportPaperRecord
+		if err2 := json.Unmarshal([]byte(papersJson), &single); err2 != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("invalid papers_json: %v", err)), nil
+		}
+		records = []exportPaperRecord{single}
+	}
+	if len(records) == 0 {
+		return mcp.NewToolResultError("papers_json contains no records"), nil
+	}
+	formatted, err := formatExportRecords(records, format)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return mcp.NewToolResultText(formatted), nil
 }
 
 // downloadCnkiPaperHandler downloads a paper from CNKI given URL, title, or query.
@@ -454,7 +732,7 @@ func downloadCnkiPaperHandler(ctx context.Context, request mcp.CallToolRequest) 
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client := NewCnkiClient()
+	client := cnkiClient
 	if err := client.ensureSession(); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("知网会话初始化失败: %v", err)), nil
 	}
@@ -494,7 +772,7 @@ func downloadCnkiPaperHandler(ctx context.Context, request mcp.CallToolRequest) 
 		paperAuthors = first.Authors
 		paperSource = first.Source
 		paperDate = first.Date
-		log.Printf("[MCP] download_cnki_paper matched: title=%q, url=%s\n", paperTitle, urlStr)
+		log.Printf("[MCP] download_cnki_paper matched: title=%q, url=%s\n", paperTitle, redactURLForLog(urlStr))
 	}
 
 	// Download the paper
@@ -527,7 +805,7 @@ func listDownloadedPapersHandler(ctx context.Context, request mcp.CallToolReques
 
 	files, err := ListSandboxFiles(subfolder)
 	if err != nil {
-		return mcp.NewToolResultText(fmt.Sprintf("读取沙盒目录失败: %v", err)), nil
+		return mcp.NewToolResultError(fmt.Sprintf("读取沙盒目录失败: %v", err)), nil
 	}
 
 	if len(files) == 0 {

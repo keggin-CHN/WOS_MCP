@@ -89,6 +89,10 @@ export interface SettingsPayload {
   has_password: boolean;
   port: number;
   listen_public: boolean;
+  restrict_local_pdf: boolean;
+  api_token: string;
+  has_api_token: boolean;
+  clear_api_token?: boolean;
   download_path: string;
   local_pdf_roots: string[];
   unpaywall_email: string;
@@ -202,6 +206,7 @@ export interface PaperReadResult {
   returned_chars: number;
   has_more: boolean;
   pages?: PaperPage[];
+  content?: string;
   text?: string;
   pages_without_text?: number[];
 }

@@ -138,4 +138,44 @@ func TestMultiProtocolEndpoints(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected /health 200 without token, got %d", rec.Code)
 	}
+
+	// Read-only discovery endpoints reject non-GET/HEAD methods.
+	for _, path := range []string{"/health", "/api/info", "/api/docs", "/"} {
+		req = httptest.NewRequest(http.MethodPost, path, nil)
+		req.Header.Set("Authorization", "Bearer test-secret-token")
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("POST %s must return 405, got %d", path, rec.Code)
+		}
+	}
+
+	// Oversized JSON-RPC body returns 413 Request Entity Too Large.
+	bigBody := bytes.Repeat([]byte("a"), maxRPCBodyLen+16)
+	req = httptest.NewRequest(http.MethodPost, "/jsonrpc", bytes.NewReader(bigBody))
+	req.Header.Set("Authorization", "Bearer test-secret-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized /jsonrpc body must return 413, got %d", rec.Code)
+	}
+
+	// Cross-site browser GET without Origin header must be blocked via Sec-Fetch-Site.
+	req = httptest.NewRequest(http.MethodGet, "/api/papers", nil)
+	req.Header.Set("Authorization", "Bearer test-secret-token")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("Sec-Fetch-Site: cross-site must be rejected with 403, got %d", rec.Code)
+	}
+
+	// Multi-segment /api/tools/a/b returns 400 invalid tool name.
+	req = httptest.NewRequest(http.MethodPost, "/api/tools/a/b", bytes.NewBufferString(`{}`))
+	req.Header.Set("Authorization", "Bearer test-secret-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("multi-segment /api/tools/a/b must return 400, got %d", rec.Code)
+	}
 }

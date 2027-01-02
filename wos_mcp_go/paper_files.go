@@ -75,7 +75,19 @@ func sanitizeSandboxPath(relPath string) (string, error) {
 	if !filepath.IsLocal(relPath) || strings.Contains(relPath, ":") {
 		return "", fmt.Errorf("access denied: use a relative path inside download, without '..' or a drive prefix")
 	}
-	root, err := resolveExistingPath(downloadDir)
+	if relPath != "." {
+		for _, seg := range strings.Split(relPath, "/") {
+			if seg == "" || seg == "." {
+				continue
+			}
+			// On Windows, Win32 strips trailing spaces/dots from path components,
+			// which can turn segments like ".. " or "... " into parent traversal.
+			if strings.TrimRight(seg, ". ") == "" {
+				return "", fmt.Errorf("access denied: invalid path segment %q", seg)
+			}
+		}
+	}
+	root, err := resolveExistingPath(getDownloadDir())
 	if err != nil {
 		return "", err
 	}
@@ -100,7 +112,7 @@ func EnsureSandboxFolder(subfolder string) (string, string, error) {
 	if err := os.MkdirAll(abs, 0755); err != nil {
 		return "", "", fmt.Errorf("create download directory: %w", err)
 	}
-	root, err := resolveExistingPath(downloadDir)
+	root, err := resolveExistingPath(getDownloadDir())
 	if err != nil {
 		return "", "", err
 	}
@@ -116,7 +128,7 @@ func ListSandboxFiles(subfolder string) ([]SandboxFileInfo, error) {
 	if _, err := os.Stat(target); os.IsNotExist(err) {
 		return []SandboxFileInfo{}, nil
 	}
-	root, err := resolveExistingPath(downloadDir)
+	root, err := resolveExistingPath(getDownloadDir())
 	if err != nil {
 		return nil, err
 	}
@@ -141,6 +153,18 @@ func ListSandboxFiles(subfolder string) ([]SandboxFileInfo, error) {
 	return results, err
 }
 
+func hasWindowsAlternateDataStream(p string) bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	// On Windows only a leading drive prefix like "C:" may contain ':'.
+	// Any ':' at index >= 2 indicates an NTFS Alternate Data Stream (e.g. secret.txt:fake.pdf).
+	if len(p) >= 2 && p[1] == ':' {
+		return strings.Contains(p[2:], ":")
+	}
+	return strings.Contains(p, ":")
+}
+
 // Relative paths retain sandbox semantics. Absolute paths/URIs are read-only
 // and limited to PDFs; a public listener requires explicitly configured roots.
 func resolvePaperPath(input string) (string, error) {
@@ -158,17 +182,23 @@ func resolvePaperPath(input string) (string, error) {
 		}
 		path = u.Path
 		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
-			if runtime.GOOS != "windows" {
-				return "", fmt.Errorf("remote file URI is unsupported; provide a path on the MCP server")
-			}
-			path = "//" + u.Host + path
-		} else if runtime.GOOS == "windows" && len(path) >= 3 && path[0] == '/' && path[2] == ':' {
+			return "", fmt.Errorf("remote/UNC file URI is not allowed; provide a local path on the MCP server")
+		}
+		if runtime.GOOS == "windows" && len(path) >= 3 && path[0] == '/' && path[2] == ':' {
 			path = path[1:]
 		}
 		path = filepath.FromSlash(path)
 		if !filepath.IsAbs(path) {
 			return "", fmt.Errorf("file URI must contain an absolute path on the MCP server")
 		}
+	}
+	// Block Windows UNC/SMB remote shares (\\server\share, //server/share, \/..., /\...)
+	// and Win32 device namespaces (\\.\..., \\?\...) to prevent outbound SMB / NTLM hash leakage.
+	if isUNCOrDevicePath(path) {
+		return "", fmt.Errorf("UNC/network or device paths are not allowed; provide a local disk path")
+	}
+	if hasWindowsAlternateDataStream(path) {
+		return "", fmt.Errorf("NTFS alternate data streams are not allowed")
 	}
 	if strings.HasPrefix(path, "~/") || strings.HasPrefix(path, "~\\") {
 		homeDir, err := os.UserHomeDir()
@@ -184,7 +214,10 @@ func resolvePaperPath(input string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("open path on the MCP server: %w", err)
 	}
-	root, err := resolveExistingPath(downloadDir)
+	if isUNCOrDevicePath(abs) || hasWindowsAlternateDataStream(abs) {
+		return "", fmt.Errorf("resolved path is a disallowed UNC/device or ADS path")
+	}
+	root, err := resolveExistingPath(getDownloadDir())
 	if err != nil {
 		return "", err
 	}
@@ -197,17 +230,21 @@ func resolvePaperPath(input string) (string, error) {
 	cfg := LoadConfig()
 	roots := getStringSlice(cfg, "local_pdf_roots")
 	public, _ := cfg["listen_public"].(bool)
-	if len(roots) == 0 && !public {
+	restrictLocal, _ := cfg["restrict_local_pdf"].(bool)
+	if len(roots) == 0 && !public && !restrictLocal {
 		return abs, nil
 	}
 	for _, allowed := range roots {
+		if isUNCOrDevicePath(allowed) {
+			continue
+		}
 		if !filepath.IsAbs(allowed) {
 			allowed = filepath.Join(filepath.Dir(ConfigPath), allowed)
 		}
 		canonical, err := filepath.EvalSymlinks(allowed)
-		if err == nil && pathWithin(canonical, abs) {
+		if err == nil && !isUNCOrDevicePath(canonical) && pathWithin(canonical, abs) {
 			return abs, nil
 		}
 	}
-	return "", fmt.Errorf("PDF path is outside local_pdf_roots; configure its directory in config.json (public listeners default to the download sandbox)")
+	return "", fmt.Errorf("PDF path is outside local_pdf_roots; configure its directory in config.json (public or restricted mode defaults to the download sandbox)")
 }

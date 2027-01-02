@@ -9,9 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -29,8 +27,9 @@ import (
 var desktopAssets embed.FS
 
 var (
-	desktopCtxMu sync.RWMutex
-	desktopCtx   context.Context
+	desktopCtxMu  sync.RWMutex
+	desktopCtx    context.Context
+	pendingStepMu sync.Mutex
 )
 
 func emitDesktopEvent(name string, payload any) {
@@ -98,17 +97,21 @@ type AuthStatusResult struct {
 }
 
 type SettingsPayload struct {
-	Username       string   `json:"username"`
-	Password       string   `json:"password"`
-	HasPassword    bool     `json:"has_password"`
-	Port           int      `json:"port"`
-	ListenPublic   bool     `json:"listen_public"`
-	DownloadPath   string   `json:"download_path"`
-	LocalPDFRoots  []string `json:"local_pdf_roots"`
-	UnpaywallEmail string   `json:"unpaywall_email"`
-	ConfigPath     string   `json:"config_path"`
-	DownloadAbsDir string   `json:"download_abs_dir"`
-	LogFilePath    string   `json:"log_file_path"`
+	Username         string   `json:"username"`
+	Password         string   `json:"password"`
+	HasPassword      bool     `json:"has_password"`
+	Port             int      `json:"port"`
+	ListenPublic     bool     `json:"listen_public"`
+	RestrictLocalPDF bool     `json:"restrict_local_pdf"`
+	APIToken         string   `json:"api_token"`
+	HasAPIToken      bool     `json:"has_api_token"`
+	ClearAPIToken    bool     `json:"clear_api_token,omitempty"`
+	DownloadPath     string   `json:"download_path"`
+	LocalPDFRoots    []string `json:"local_pdf_roots"`
+	UnpaywallEmail   string   `json:"unpaywall_email"`
+	ConfigPath       string   `json:"config_path"`
+	DownloadAbsDir   string   `json:"download_abs_dir"`
+	LogFilePath      string   `json:"log_file_path"`
 }
 
 type SnapshotResult struct {
@@ -153,10 +156,11 @@ func maskSecret(s string) string {
 	if s == "" {
 		return ""
 	}
-	if len(s) <= 8 {
+	runes := []rune(s)
+	if len(runes) <= 8 {
 		return "****"
 	}
-	return s[:4] + "••••" + s[len(s)-4:]
+	return string(runes[:4]) + "••••" + string(runes[len(runes)-4:])
 }
 
 func currentAuthStatus(verifyLive bool) AuthStatusResult {
@@ -184,13 +188,22 @@ func currentAuthStatus(verifyLive bool) AuthStatusResult {
 	cnkiValid := cnkiLogged
 	if verifyLive && cnkiLogged {
 		cli := NewCnkiClient()
+		defer cli.session.CloseIdleConnections()
 		cli.injectCookiesFromMap(cnkiMap)
-		req, _ := http.NewRequest("GET", "https://kns.cnki.net/kns8s/AdvSearch", nil)
-		req.Header.Set("User-Agent", userAgent)
-		resp, err := cli.session.Do(req)
-		if err == nil {
-			resp.Body.Close()
-			cnkiValid = resp.StatusCode == 200 && strings.Contains(resp.Request.URL.String(), "kns.cnki.net")
+		req, errReq := http.NewRequest("GET", "https://kns.cnki.net/kns8s/AdvSearch", nil)
+		if errReq == nil {
+			req.Header.Set("User-Agent", userAgent)
+			resp, err := cli.session.Do(req)
+			if err == nil {
+				resp.Body.Close()
+				finalURL := strings.ToLower(resp.Request.URL.String())
+				cnkiValid = resp.StatusCode == 200 &&
+					strings.Contains(finalURL, "kns.cnki.net") &&
+					!strings.Contains(finalURL, "verify/home") &&
+					!strings.Contains(finalURL, "login")
+			} else {
+				cnkiValid = false
+			}
 		} else {
 			cnkiValid = false
 		}
@@ -261,63 +274,90 @@ func (a *DesktopApp) GetSettings() SettingsPayload {
 	cfg := LoadConfig()
 	user, pwd := GetCredentials(cfg)
 	listenPublic, _ := cfg["listen_public"].(bool)
+	restrictLocalPDF, _ := cfg["restrict_local_pdf"].(bool)
 	dp := getStr(cfg, "download_path")
 	if dp == "" {
 		dp = "download"
 	}
 	return SettingsPayload{
-		Username:       user,
-		Password:       "",
-		HasPassword:    pwd != "",
-		Port:           getInt(cfg, "port", 5000),
-		ListenPublic:   listenPublic,
-		DownloadPath:   dp,
-		LocalPDFRoots:  getStringSlice(cfg, "local_pdf_roots"),
-		UnpaywallEmail: getStr(cfg, "unpaywall_email"),
-		ConfigPath:     ConfigPath,
-		DownloadAbsDir: downloadDir,
-		LogFilePath:    filepath.Join(filepath.Dir(ConfigPath), "debug.log"),
+		Username:         user,
+		Password:         "",
+		HasPassword:      pwd != "",
+		Port:             getInt(cfg, "port", 5000),
+		ListenPublic:     listenPublic,
+		RestrictLocalPDF: restrictLocalPDF,
+		APIToken:         "",
+		HasAPIToken:      configuredAPIToken() != "",
+		DownloadPath:     dp,
+		LocalPDFRoots:    getStringSlice(cfg, "local_pdf_roots"),
+		UnpaywallEmail:   getStr(cfg, "unpaywall_email"),
+		ConfigPath:       ConfigPath,
+		DownloadAbsDir:   getDownloadDir(),
+		LogFilePath:      currentLogFilePath(),
 	}
 }
 
 func (a *DesktopApp) SaveSettings(req SettingsPayload) ActionResult {
-	cfg := LoadConfig()
-	_, existingPwd := GetCredentials(cfg)
-	newPwd := req.Password
-	if newPwd == "" {
-		newPwd = existingPwd
+	if req.Port < 1 || req.Port > 65535 {
+		return ActionResult{OK: false, Message: "端口必须在 1 到 65535 之间"}
 	}
-	if req.Username != "" || req.Password != "" {
-		SetCredentials(cfg, strings.TrimSpace(req.Username), newPwd)
-		// Clear pause reason so user can retry immediately with updated credentials.
-		setAuthPaused("")
-	}
-	if req.Port > 0 && req.Port <= 65535 {
-		cfg["port"] = req.Port
-	}
-	cfg["listen_public"] = req.ListenPublic
+	var resolvedDownloadDir string
 	if strings.TrimSpace(req.DownloadPath) != "" {
-		dp := strings.TrimSpace(req.DownloadPath)
-		cfg["download_path"] = dp
-		if !filepath.IsAbs(dp) {
-			dp = filepath.Join(filepath.Dir(ConfigPath), dp)
+		var err error
+		resolvedDownloadDir, err = validateDownloadDirPath(strings.TrimSpace(req.DownloadPath))
+		if err != nil {
+			return ActionResult{OK: false, Message: "下载目录无效: " + err.Error()}
 		}
-		downloadDir = dp
-		_ = os.MkdirAll(downloadDir, 0755)
 	}
-	if req.LocalPDFRoots != nil {
-		clean := []string{}
-		for _, r := range req.LocalPDFRoots {
-			if t := strings.TrimSpace(r); t != "" {
+	credsChanged := false
+	err := UpdateConfig(func(cfg Config) error {
+		existingUser, existingPwd := GetCredentials(cfg)
+		trimmedUser := strings.TrimSpace(req.Username)
+		newPwd := req.Password
+		if newPwd == "" {
+			newPwd = existingPwd
+		}
+		credsChanged = req.Password != "" || (trimmedUser != "" && trimmedUser != existingUser)
+		if credsChanged {
+			SetCredentials(cfg, trimmedUser, newPwd)
+		}
+		cfg["port"] = req.Port
+		cfg["listen_public"] = req.ListenPublic
+		cfg["restrict_local_pdf"] = req.RestrictLocalPDF
+		if req.ClearAPIToken {
+			delete(cfg, "api_token")
+		} else if tok := strings.TrimSpace(req.APIToken); tok != "" {
+			cfg["api_token"] = tok
+		}
+		if resolvedDownloadDir != "" {
+			cfg["download_path"] = strings.TrimSpace(req.DownloadPath)
+		}
+		if req.LocalPDFRoots != nil {
+			clean := []string{}
+			for _, r := range req.LocalPDFRoots {
+				t := strings.TrimSpace(r)
+				if t == "" {
+					continue
+				}
+				if isUNCOrDevicePath(t) || hasWindowsAlternateDataStream(t) {
+					return fmt.Errorf("白名单目录不允许使用 UNC 网络路径或 ADS 路径: %s", t)
+				}
 				clean = append(clean, t)
 			}
+			cfg["local_pdf_roots"] = clean
 		}
-		cfg["local_pdf_roots"] = clean
-	}
-	cfg["unpaywall_email"] = strings.TrimSpace(req.UnpaywallEmail)
-
-	if err := SaveConfig(cfg); err != nil {
+		cfg["unpaywall_email"] = strings.TrimSpace(req.UnpaywallEmail)
+		return nil
+	})
+	if err != nil {
 		return ActionResult{OK: false, Message: "保存配置失败: " + err.Error()}
+	}
+	if credsChanged {
+		setAuthPaused("")
+	}
+	if resolvedDownloadDir != "" {
+		setDownloadDir(resolvedDownloadDir)
+		_ = os.MkdirAll(resolvedDownloadDir, 0755)
 	}
 	log.Println("[Settings] 配置已更新并保存到 config.json")
 	emitDesktopEvent("app:status", nil)
@@ -358,7 +398,10 @@ func (a *DesktopApp) StartLogin(service string) ActionResult {
 	}
 
 	loginWoS := func(continueAll bool) ActionResult {
+		wosSessionLock.Lock()
+		defer wosSessionLock.Unlock()
 		client := NewWosLoginClient(username, password)
+		defer client.client.CloseIdleConnections()
 		sid, cookies, err := client.Login()
 		if err != nil {
 			var chErr *AuthChallengeError
@@ -381,7 +424,10 @@ func (a *DesktopApp) StartLogin(service string) ActionResult {
 	}
 
 	loginCNKI := func() ActionResult {
+		cnkiSessionLock.Lock()
+		defer cnkiSessionLock.Unlock()
 		c := NewCnkiClient()
+		defer c.session.CloseIdleConnections()
 		if err := c.login(username, password); err != nil {
 			var chErr *AuthChallengeError
 			if errors.As(err, &chErr) && chErr.Pending != nil {
@@ -459,7 +505,9 @@ func (a *DesktopApp) RefreshCaptcha() ActionResult {
 	if err != nil {
 		return ActionResult{OK: false, Message: "刷新验证码失败: " + err.Error(), Challenge: p.ToPublic()}
 	}
+	p.mu.Lock()
 	p.CaptchaImage = img
+	p.mu.Unlock()
 	pub := p.ToPublic()
 	emitDesktopEvent("auth:challenge", pub)
 	return ActionResult{OK: true, Message: "验证码已刷新", Challenge: pub}
@@ -474,23 +522,38 @@ func (a *DesktopApp) PickFreePortAndRestartSSE() ActionResult {
 		host = "0.0.0.0"
 	}
 	chosen := 0
-	for p := basePort + 1; p < basePort+50; p++ {
-		if p > 65535 {
-			break
+	tryPort := func(p int) bool {
+		if p < 1 || p > 65535 {
+			return false
 		}
 		ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, p))
 		if err == nil {
 			_ = ln.Close()
 			chosen = p
+			return true
+		}
+		return false
+	}
+	for p := basePort + 1; p < basePort+50 && p <= 65535; p++ {
+		if tryPort(p) {
 			break
+		}
+	}
+	if chosen == 0 {
+		for p := 5000; p < 5050; p++ {
+			if p != basePort && tryPort(p) {
+				break
+			}
 		}
 	}
 	if chosen == 0 {
 		return ActionResult{OK: false, Message: "未找到可用空闲端口，请在服务设置中手动指定"}
 	}
 	_ = mcpHTTPManager.Stop()
-	cfg["port"] = chosen
-	if err := SaveConfig(cfg); err != nil {
+	if err := UpdateConfig(func(cfg Config) error {
+		cfg["port"] = chosen
+		return nil
+	}); err != nil {
 		return ActionResult{OK: false, Message: "保存新端口失败: " + err.Error()}
 	}
 	if err := mcpHTTPManager.Start(); err != nil {
@@ -521,6 +584,8 @@ func (a *DesktopApp) completePendingStep(
 	fn func(p *PendingAuthSession) (*http.Response, string, *goquery.Document, error),
 	label string,
 ) ActionResult {
+	pendingStepMu.Lock()
+	defer pendingStepMu.Unlock()
 	start := time.Now()
 	p := getPendingAuth()
 	if p == nil {
@@ -552,13 +617,19 @@ func (a *DesktopApp) completePendingStep(
 	username, password := GetCredentials(cfg)
 
 	if p.Service == "cnki" {
+		cnkiSessionLock.Lock()
 		if p.CnkiClient == nil {
 			p.CnkiClient = NewCnkiClient()
 			p.CnkiClient.session.Jar = p.Client.client.Jar
 		}
-		if err := p.CnkiClient.finishLoginAfterSSOWithTracker(resp, doc, p.Client.cookieTracker); err != nil {
+		finishErr := p.CnkiClient.finishLoginAfterSSOWithClient(resp, doc, p.Client)
+		if finishErr == nil {
+			_ = p.CnkiClient.persistCookies(username, password)
+		}
+		cnkiSessionLock.Unlock()
+		if finishErr != nil {
 			var chErr *AuthChallengeError
-			if errors.As(err, &chErr) && chErr.Pending != nil {
+			if errors.As(finishErr, &chErr) && chErr.Pending != nil {
 				chErr.Pending.Service = "cnki"
 				chErr.Pending.CnkiClient = p.CnkiClient
 				setPendingAuth(chErr.Pending)
@@ -567,9 +638,10 @@ func (a *DesktopApp) completePendingStep(
 				return ActionResult{OK: false, Message: chErr.Error(), Challenge: pub}
 			}
 			clearPendingAuth()
-			return ActionResult{OK: false, Message: "CNKI 登录收尾失败: " + err.Error()}
+			emitDesktopEvent("auth:challenge", nil)
+			emitDesktopEvent("auth:updated", currentAuthStatus(false))
+			return ActionResult{OK: false, Message: "CNKI 登录收尾失败: " + finishErr.Error()}
 		}
-		_ = p.CnkiClient.persistCookies(username, password)
 		clearPendingAuth()
 		setAuthPaused("")
 		RecordActivity("auth", "cnki", "CNKI 验证成功", "已获取 LID 与全域凭证", time.Since(start).Milliseconds(), "ok")
@@ -580,7 +652,12 @@ func (a *DesktopApp) completePendingStep(
 	}
 
 	// WoS service completion
+	wosSessionLock.Lock()
 	sid, cookies, err := p.Client.finishWosLogin(resp, body, doc)
+	if err == nil {
+		persistWosSession(username, password, sid, cookies)
+	}
+	wosSessionLock.Unlock()
 	if err != nil {
 		var chErr *AuthChallengeError
 		if errors.As(err, &chErr) && chErr.Pending != nil {
@@ -592,10 +669,11 @@ func (a *DesktopApp) completePendingStep(
 			return ActionResult{OK: false, Message: chErr.Error(), Challenge: pub}
 		}
 		clearPendingAuth()
+		emitDesktopEvent("auth:challenge", nil)
+		emitDesktopEvent("auth:updated", currentAuthStatus(false))
 		RecordActivity("auth", "wos", label+"后未拿到 SID", err.Error(), time.Since(start).Milliseconds(), "error")
 		return ActionResult{OK: false, Message: "WoS 登录收尾失败: " + err.Error()}
 	}
-	persistWosSession(username, password, sid, cookies)
 	RecordActivity("auth", "wos", "WoS 验证成功", "SID: "+maskSecret(sid), time.Since(start).Milliseconds(), "ok")
 
 	continueAll := p.ContinueAll
@@ -605,21 +683,30 @@ func (a *DesktopApp) completePendingStep(
 
 	if continueAll {
 		// Reuse newly captured CASTGC silently for CNKI!
+		cnkiSessionLock.Lock()
 		c := NewCnkiClient()
-		if err := c.login(username, password); err != nil {
+		cnkiErr := c.login(username, password)
+		if cnkiErr == nil {
+			_ = c.persistCookies(username, password)
+		}
+		c.session.CloseIdleConnections()
+		cnkiSessionLock.Unlock()
+		if cnkiErr != nil {
 			var chErr *AuthChallengeError
-			if errors.As(err, &chErr) && chErr.Pending != nil {
+			if errors.As(cnkiErr, &chErr) && chErr.Pending != nil {
 				chErr.Pending.Service = "cnki"
 				chErr.Pending.ContinueAll = false
 				setPendingAuth(chErr.Pending)
 				pub := chErr.Pending.ToPublic()
 				emitDesktopEvent("auth:challenge", pub)
+				emitDesktopEvent("auth:updated", currentAuthStatus(false))
+				emitDesktopEvent("app:status", nil)
 				return ActionResult{OK: false, Message: "WoS 登录成功！知网仍需验证: " + chErr.Error(), Challenge: pub}
 			}
 			emitDesktopEvent("auth:updated", currentAuthStatus(false))
-			return ActionResult{OK: false, Message: "WoS 登录成功，但 CNKI 登录失败: " + err.Error()}
+			emitDesktopEvent("app:status", nil)
+			return ActionResult{OK: false, Message: "WoS 登录成功，但 CNKI 登录失败: " + cnkiErr.Error()}
 		}
-		_ = c.persistCookies(username, password)
 		RecordActivity("auth", "cnki", "CNKI 共享 SSO 自动登录成功", "复用 CASTGC", time.Since(start).Milliseconds(), "ok")
 		emitDesktopEvent("auth:updated", currentAuthStatus(false))
 		emitDesktopEvent("app:status", nil)
@@ -639,21 +726,27 @@ func (a *DesktopApp) CancelChallenge() ActionResult {
 }
 
 func (a *DesktopApp) LogoutClearSessions() ActionResult {
-	cfg := LoadConfig()
-	cfg["wos_sid"] = ""
-	cfg["wos_cookies"] = map[string]any{}
-	cfg["cnki_cookies"] = map[string]any{}
-	cfg["wos_last_auth"] = ""
-	cfg["cnki_last_auth"] = ""
-	delete(cfg, "uia_cookies")
-	delete(cfg, "sso_cookies")
-	_ = SaveConfig(cfg)
+	wosSessionLock.Lock()
+	cnkiSessionLock.Lock()
+	_ = UpdateConfig(func(cfg Config) error {
+		cfg["wos_sid"] = ""
+		cfg["wos_cookies"] = map[string]any{}
+		cfg["cnki_cookies"] = map[string]any{}
+		cfg["wos_last_auth"] = ""
+		cfg["cnki_last_auth"] = ""
+		delete(cfg, "uia_cookies")
+		delete(cfg, "sso_cookies")
+		return nil
+	})
 	clearSharedSSOCookies()
 	clearPendingAuth()
 	setAuthPaused("已手动清除会话，请点击重新登录")
 	if jar, err := newCookieJar(); err == nil {
 		cnkiClient.session.Jar = jar
 	}
+	cnkiClient.clearAllTurnPageTokens()
+	cnkiSessionLock.Unlock()
+	wosSessionLock.Unlock()
 	RecordActivity("auth", "cas", "清除所有会话凭证", "已退出 WoS 与 CNKI 登录态", 0, "ok")
 	emitDesktopEvent("auth:challenge", nil)
 	emitDesktopEvent("auth:updated", currentAuthStatus(false))
@@ -670,6 +763,13 @@ func (a *DesktopApp) ReadPaperPreview(relPath string, startPage, endPage, maxCha
 	if maxChars <= 0 {
 		maxChars = 12000
 	}
+	if maxChars > maxReadChars {
+		maxChars = maxReadChars
+	}
+	if !strings.EqualFold(filepath.Ext(strings.TrimSpace(relPath)), ".pdf") {
+		startPage = 0
+		endPage = 0
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return ReadPaper(ctx, relPath, ReadOptions{
@@ -681,14 +781,14 @@ func (a *DesktopApp) ReadPaperPreview(relPath string, startPage, endPage, maxCha
 }
 
 func openWithOS(target string) error {
-	switch runtime.GOOS {
-	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", target).Start()
-	case "darwin":
-		return exec.Command("open", target).Start()
-	default:
-		return exec.Command("xdg-open", target).Start()
+	clean := strings.TrimSpace(target)
+	if clean == "" || isUNCOrDevicePath(clean) || !filepath.IsAbs(clean) {
+		return errors.New("refusing to open non-local or relative path")
 	}
+	if _, err := os.Stat(clean); err != nil {
+		return err
+	}
+	return openLocalPathWithOS(clean)
 }
 
 func (a *DesktopApp) OpenPaperFile(relPath string) ActionResult {
@@ -708,15 +808,16 @@ func (a *DesktopApp) OpenPaperFile(relPath string) ActionResult {
 }
 
 func (a *DesktopApp) OpenDownloadFolder() ActionResult {
-	_ = os.MkdirAll(downloadDir, 0755)
-	if err := openWithOS(downloadDir); err != nil {
+	dir := getDownloadDir()
+	_ = os.MkdirAll(dir, 0755)
+	if err := openWithOS(dir); err != nil {
 		return ActionResult{OK: false, Message: "打开目录失败: " + err.Error()}
 	}
-	return ActionResult{OK: true, Message: downloadDir}
+	return ActionResult{OK: true, Message: dir}
 }
 
 func (a *DesktopApp) OpenLogFile() ActionResult {
-	p := filepath.Join(filepath.Dir(ConfigPath), "debug.log")
+	p := currentLogFilePath()
 	if _, err := os.Stat(p); err != nil {
 		return ActionResult{OK: false, Message: "日志文件尚未生成"}
 	}
@@ -848,6 +949,10 @@ func (a *DesktopApp) DownloadPaperUI(source, urlStr, title, doiOrID, subfolder s
 	if source == "cnki" || isCNKIURL(urlStr) {
 		relPath, _, filename, sz, err := cnkiClient.DownloadPaper(ctx, urlStr, subfolder, title)
 		if err != nil {
+			var chErr *AuthChallengeError
+			if errors.As(err, &chErr) && chErr.Pending != nil {
+				emitDesktopEvent("auth:challenge", chErr.Pending.ToPublic())
+			}
 			RecordActivity("download", "cnki", "下载失败: "+title, err.Error(), time.Since(start).Milliseconds(), "error")
 			return ActionResult{OK: false, Message: "知网下载失败: " + err.Error()}
 		}
@@ -875,7 +980,10 @@ func (a *DesktopApp) DownloadPaperUI(source, urlStr, title, doiOrID, subfolder s
 		return ActionResult{OK: false, Message: err.Error()}
 	}
 	if res.IsError {
-		msg := fmt.Sprintf("%v", res.Content)
+		if p := getPendingAuth(); p != nil {
+			emitDesktopEvent("auth:challenge", p.ToPublic())
+		}
+		msg := extractToolResultText(res)
 		RecordActivity("download", "wos", "下载失败: "+title, msg, time.Since(start).Milliseconds(), "error")
 		return ActionResult{OK: false, Message: msg}
 	}

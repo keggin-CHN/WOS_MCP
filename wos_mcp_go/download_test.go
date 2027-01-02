@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -19,8 +20,13 @@ import (
 func TestDownloadReadsAndContinuesByDefault(t *testing.T) {
 	paperTestEnvironment(t)
 	origValidate := validateDownloadURL
+	origClient := literatureHTTPClient
 	validateDownloadURL = func(context.Context, string) error { return nil }
-	t.Cleanup(func() { validateDownloadURL = origValidate })
+	literatureHTTPClient = &http.Client{Timeout: 30 * time.Second}
+	t.Cleanup(func() {
+		validateDownloadURL = origValidate
+		literatureHTTPClient = origClient
+	})
 	pdf := fixturePDF(t, "第一部分正文", "第二部分正文")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/pdf")
@@ -197,6 +203,20 @@ func TestDownloadBlocksSSRFTargets(t *testing.T) {
 	}
 	if _, err := encryptPassword("pw", "short"); err == nil {
 		t.Fatal("encryptPassword must return error on invalid AES key length")
+	}
+	if _, err := safeDownloadDialContext(context.Background(), "tcp", "127.0.0.1:80"); err == nil {
+		t.Fatal("safeDownloadDialContext must block loopback IP at dial time")
+	}
+	if got := escapeDOIPath("10.1038/s41586-020-2649-2"); got != "10.1038/s41586-020-2649-2" {
+		t.Fatalf("escapeDOIPath should keep slash separator: %q", got)
+	}
+	if got := escapeDOIPath("10.1000/a#b?c"); got != "10.1000/a%23b%3Fc" {
+		t.Fatalf("escapeDOIPath should escape special chars in segments: %q", got)
+	}
+	// Explicit invalid doi param must be rejected immediately instead of falling through to CNKI search.
+	doiRes, err := downloadLiteratureHandler(context.Background(), makeCallToolRequest(map[string]any{"doi": "10.1000/../../secret"}))
+	if err != nil || !doiRes.IsError || !strings.Contains(extractToolResultText(doiRes), "无效的 DOI") {
+		t.Fatalf("expected invalid DOI error without CNKI fallthrough, got res=%+v err=%v", doiRes, err)
 	}
 }
 

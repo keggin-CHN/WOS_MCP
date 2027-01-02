@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -23,7 +24,7 @@ import (
 const (
 	appName       = "njfu wos"
 	mcpServerName = "njfu-wos"
-	appVersion    = "1.3.3"
+	appVersion    = "1.3.4"
 	maxRPCBodyLen = 4 << 20 // 4 MiB
 )
 
@@ -200,6 +201,10 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 				http.Error(w, "forbidden host", http.StatusForbidden)
 				return
 			}
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+				http.Error(w, "forbidden cross-site request", http.StatusForbidden)
+				return
+			}
 			origin := strings.TrimSpace(r.Header.Get("Origin"))
 			if origin != "" {
 				if !isLoopbackOrigin(origin) {
@@ -253,9 +258,13 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "use POST with JSON-RPC 2.0 body"})
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, maxRPCBodyLen))
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxRPCBodyLen+1))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(body) > maxRPCBodyLen {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
 			return
 		}
 		resp := mcpSrv.HandleMessage(r.Context(), json.RawMessage(body))
@@ -268,6 +277,10 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 
 	// 4. Lightweight health & discovery endpoints
 	mux.HandleFunc("/health", guard(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
+			return
+		}
 		cfg := LoadConfig()
 		cnkiMap := getMap(cfg, "cnki_cookies")
 		cnkiLID, _ := cnkiMap["LID"].(string)
@@ -285,11 +298,19 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 	}))
 
 	mux.HandleFunc("/api/info", guard(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, buildAPIDocsPayload(addr))
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
+			return
+		}
+		writeJSON(w, http.StatusOK, buildAPIDocsPayloadForRequest(addr, !listenPublic || isLoopbackRemote(r.RemoteAddr)))
 	}))
 
 	mux.HandleFunc("/api/docs", guard(func(w http.ResponseWriter, r *http.Request) {
-		doc := buildAPIDocsPayload(addr)
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
+			return
+		}
+		doc := buildAPIDocsPayloadForRequest(addr, !listenPublic || isLoopbackRemote(r.RemoteAddr))
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, doc.FullMarkdown)
@@ -321,7 +342,16 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 			Limit      int    `json:"limit"`
 			Page       int    `json:"page"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		rawSearchBody, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(rawSearchBody) > 1<<20 {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return
+		}
+		if err := json.Unmarshal(rawSearchBody, &req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 			return
 		}
@@ -332,11 +362,11 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 		if req.Limit <= 0 {
 			req.Limit = 20
 		}
-		if req.Page <= 0 {
-			req.Page = 1
-		}
 		toolName := "search_cnki"
-		args := map[string]any{"query": req.Query, "limit": req.Limit, "page": req.Page}
+		args := map[string]any{"query": req.Query, "limit": req.Limit}
+		if req.Page > 0 {
+			args["page"] = req.Page
+		}
 		if strings.EqualFold(req.Source, "wos") {
 			toolName = "search_literature"
 		} else if req.SearchType != "" {
@@ -359,14 +389,18 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 			return
 		}
 		toolName := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/tools/"), "/")
-		if toolName == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing tool name"})
+		if toolName == "" || strings.Contains(toolName, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid or missing tool name"})
 			return
 		}
 		var args map[string]any
-		rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxRPCBodyLen))
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxRPCBodyLen+1))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(rawBody) > maxRPCBodyLen {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
 			return
 		}
 		if len(strings.TrimSpace(string(rawBody))) > 0 {
@@ -391,6 +425,10 @@ func buildMultiProtocolHandler(mcpSrv *server.MCPServer, addr string, listenPubl
 	mux.HandleFunc("/", guard(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
 			return
 		}
 		base := "http://" + displayAddrFromListen(addr)
@@ -439,11 +477,17 @@ func (m *MultiProtocolServer) StartWithAddr(overrideAddr string, overridePublic 
 		emitDesktopEvent("app:status", nil)
 		return err
 	}
+	if strings.HasSuffix(addr, ":0") {
+		if bound := ln.Addr().String(); bound != "" {
+			addr = bound
+		}
+	}
 
 	handler, sseSrv, streamSrv := buildMultiProtocolHandler(sharedMCPServer(), addr, listenPublic)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	m.ln = ln
 	m.httpSrv = srv
@@ -510,7 +554,7 @@ func (m *MultiProtocolServer) Stop() error {
 func (m *MultiProtocolServer) Status() (bool, string, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.addr == "" {
+	if m.addr == "" || (!m.running && m.errMsg == "") {
 		addr, _, _, _ := configuredListenAddr()
 		return m.running, addr, m.errMsg
 	}
@@ -595,13 +639,25 @@ func extractResourceDocs(mcpSrv *server.MCPServer) []ResourceDoc {
 }
 
 func buildAPIDocsPayload(listenAddr string) APIDocsPayload {
+	return buildAPIDocsPayloadForRequest(listenAddr, true)
+}
+
+func buildAPIDocsPayloadForRequest(listenAddr string, includeExePath bool) APIDocsPayload {
 	if listenAddr == "" {
 		listenAddr, _, _, _ = configuredListenAddr()
 	}
 	displayAddr := displayAddrFromListen(listenAddr)
 	baseURL := "http://" + displayAddr
 	exePath, _ := os.Executable()
-	exeEscaped := strings.ReplaceAll(exePath, `\`, `\\`)
+	if !includeExePath {
+		if base := filepath.Base(exePath); base != "" && base != "." {
+			exePath = base
+		} else {
+			exePath = "njfu wos.exe"
+		}
+	}
+	exeJSONBytes, _ := json.Marshal(exePath)
+	exeJSONQuoted := string(exeJSONBytes)
 
 	mcpURL := baseURL + "/mcp"
 	sseURL := baseURL + "/sse"
@@ -721,11 +777,11 @@ func buildAPIDocsPayload(listenAddr string) APIDocsPayload {
 		"stdio": fmt.Sprintf(`{
   "mcpServers": {
     "njfu-wos": {
-      "command": "%s",
+      "command": %s,
       "args": ["--stdio", "--no-http"]
     }
   }
-}`, exeEscaped),
+}`, exeJSONQuoted),
 		"codex_toml": fmt.Sprintf(`[mcp_servers.njfu-wos]
 type = "http"
 url = "%s"`, mcpURL),

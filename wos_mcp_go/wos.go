@@ -65,61 +65,80 @@ func searchWosPage(ctx context.Context, query string, page, pageSize int) (WosSe
 	if err != nil {
 		return WosSearchPage{}, err
 	}
-	sid, cookies, err := ensureWosSession()
-	if err != nil {
-		return WosSearchPage{}, err
-	}
-
 	first := (page-1)*pageSize + 1
-	reqURL := fmt.Sprintf("https://www.webofscience.com/api/wosnx/core/runQuerySearch?SID=%s", sid)
-	payload := map[string]interface{}{
-		"product":     "ALLDB",
-		"searchMode":  "general_semantic",
-		"viewType":    "search",
-		"serviceMode": "summary",
-		"search": map[string]interface{}{
-			"mode":        "general_semantic",
-			"database":    "ALLDB",
-			"disableEdit": false,
-			"query":       []map[string]interface{}{{"rowText": fmt.Sprintf("TS=(%s)", sanitized)}},
-			"display":     map[string]interface{}{"key": "nlp", "params": map[string]interface{}{"input": sanitized, "query_type": "Single-Term Concept"}},
-			"blending":    "blended",
-			"count":       pageSize,
-		},
-		"retrieve": map[string]interface{}{
-			"first":     first,
-			"count":     pageSize,
-			"history":   true,
-			"jcr":       true,
-			"sort":      "relevance",
-			"analyzes":  []string{"TP.Value.6"},
-			"trueCount": false,
-			"locale":    "en",
-		},
-	}
+	var body []byte
+	for attempt := 0; attempt < 2; attempt++ {
+		sid, cookies, err := ensureWosSession()
+		if err != nil {
+			return WosSearchPage{}, err
+		}
 
-	data, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, "POST", reqURL, bytes.NewBuffer(data))
-	if err != nil {
-		return WosSearchPage{}, err
-	}
-	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Origin", "https://www.webofscience.com")
-	req.Header.Set("Referer", "https://www.webofscience.com/wos/alldb/smart-search")
-	req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
-	req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
-	addWosCookies(req, cookies)
+		reqURL := fmt.Sprintf("https://www.webofscience.com/api/wosnx/core/runQuerySearch?SID=%s", sid)
+		payload := map[string]interface{}{
+			"product":     "ALLDB",
+			"searchMode":  "general_semantic",
+			"viewType":    "search",
+			"serviceMode": "summary",
+			"search": map[string]interface{}{
+				"mode":        "general_semantic",
+				"database":    "ALLDB",
+				"disableEdit": false,
+				"query":       []map[string]interface{}{{"rowText": fmt.Sprintf("TS=(%s)", sanitized)}},
+				"display":     map[string]interface{}{"key": "nlp", "params": map[string]interface{}{"input": sanitized, "query_type": "Single-Term Concept"}},
+				"blending":    "blended",
+				"count":       pageSize,
+			},
+			"retrieve": map[string]interface{}{
+				"first":     first,
+				"count":     pageSize,
+				"history":   true,
+				"jcr":       true,
+				"sort":      "relevance",
+				"analyzes":  []string{"TP.Value.6"},
+				"trueCount": false,
+				"locale":    "en",
+			},
+		}
 
-	client := &http.Client{Timeout: 20 * time.Second, Transport: newUTLSTransport()}
-	resp, err := client.Do(req)
-	if err != nil {
-		return WosSearchPage{}, err
-	}
-	defer resp.Body.Close()
+		data, _ := json.Marshal(payload)
+		req, err := http.NewRequestWithContext(ctx, "POST", reqURL, bytes.NewBuffer(data))
+		if err != nil {
+			return WosSearchPage{}, err
+		}
+		req.Header.Set("User-Agent", userAgent)
+		req.Header.Set("Origin", "https://www.webofscience.com")
+		req.Header.Set("Referer", "https://www.webofscience.com/wos/alldb/smart-search")
+		req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
+		req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
+		addWosCookies(req, cookies)
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return WosSearchPage{}, err
+		client := &http.Client{Timeout: 20 * time.Second, Transport: newUTLSTransport()}
+		resp, err := client.Do(req)
+		if err != nil {
+			client.CloseIdleConnections()
+			return WosSearchPage{}, err
+		}
+		body, err = io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close()
+		client.CloseIdleConnections()
+		if err != nil {
+			return WosSearchPage{}, err
+		}
+
+		expired := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+			strings.Contains(string(body), "Server.sessionExpired")
+		if expired {
+			log.Printf("[WOS Search] 检测到会话失效 (HTTP %d)，清理 SID 后重试\n", resp.StatusCode)
+			invalidateWosSID()
+			if attempt == 0 {
+				continue
+			}
+			return WosSearchPage{}, fmt.Errorf("WoS session expired (HTTP %d)", resp.StatusCode)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return WosSearchPage{}, fmt.Errorf("WoS search returned HTTP %d", resp.StatusCode)
+		}
+		break
 	}
 	parsedData, err := parseWosResponse(body)
 	if err != nil {
@@ -272,6 +291,7 @@ func ensureWosSession() (string, map[string]string, error) {
 	}
 
 	client := NewWosLoginClient(username, password)
+	defer client.client.CloseIdleConnections()
 	newSid, newCookies, err := client.Login()
 	if err != nil {
 		var chErr *AuthChallengeError
@@ -288,15 +308,28 @@ func ensureWosSession() (string, map[string]string, error) {
 	return newSid, newCookies, nil
 }
 
+func invalidateWosSID() {
+	wosSessionLock.Lock()
+	defer wosSessionLock.Unlock()
+	_ = UpdateConfig(func(cfg Config) error {
+		if getStr(cfg, "wos_sid") == "" {
+			return errNoConfigWrite
+		}
+		cfg["wos_sid"] = ""
+		return nil
+	})
+}
+
 func persistWosSession(username, password, sid string, cookies map[string]string) {
-	cfg := LoadConfig()
-	cfg["wos_sid"] = sid
-	cfg["wos_cookies"] = cookies
-	cfg["wos_last_auth"] = time.Now().Format("2006-01-02 15:04:05")
-	if username != "" && password != "" {
-		SetCredentials(cfg, username, password)
-	}
-	_ = SaveConfig(cfg)
+	_ = UpdateConfig(func(cfg Config) error {
+		cfg["wos_sid"] = sid
+		cfg["wos_cookies"] = cookies
+		cfg["wos_last_auth"] = time.Now().Format("2006-01-02 15:04:05")
+		if username != "" && password != "" {
+			SetCredentials(cfg, username, password)
+		}
+		return nil
+	})
 }
 
 func verifyWosSession(sid string, cookies map[string]string) bool {
@@ -318,7 +351,11 @@ func verifyWosSession(sid string, cookies map[string]string) bool {
 	}
 
 	data, _ := json.Marshal(payload)
-	req, _ := http.NewRequest("POST", url, bytes.NewBuffer(data))
+	req, err := http.NewRequest("POST", url, bytes.NewBuffer(data))
+	if err != nil {
+		log.Printf("[WOS Verify] 构造请求失败: %v\n", err)
+		return false
+	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Origin", "https://www.webofscience.com")
 	req.Header.Set("Referer", "https://www.webofscience.com/wos/alldb/smart-search")
@@ -328,6 +365,7 @@ func verifyWosSession(sid string, cookies map[string]string) bool {
 	addWosCookies(req, cookies)
 
 	client := &http.Client{Timeout: 15 * time.Second, Transport: newUTLSTransport()}
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Printf("[WOS Verify] 请求失败: %v\n", err)
@@ -392,6 +430,9 @@ func parseWosResponse(body []byte) ([]map[string]interface{}, error) {
 				}
 			}
 		}
+	}
+	if len(parsedData) == 0 && len(bytes.TrimSpace(body)) > 0 {
+		return nil, fmt.Errorf("WoS returned non-JSON response (possibly WAF, maintenance, or login page)")
 	}
 	return parsedData, nil
 }

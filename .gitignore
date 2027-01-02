@@ -15,7 +15,9 @@ build/
 
 # Logs
 *.log
+*.log.old
 debug.log
+debug.log.old
 
 # Downloads & Sandboxes
 download/

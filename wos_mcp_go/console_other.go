@@ -2,7 +2,11 @@
 
 package main
 
-import "os"
+import (
+	"os"
+	"os/exec"
+	"runtime"
+)
 
 // isStdinPiped returns true if standard input is a pipe or regular file.
 func isStdinPiped() bool {
@@ -16,3 +20,10 @@ func isStdinPiped() bool {
 // detachConsole is a no-op on non-Windows platforms: the Linux remote deploy
 // runs under nohup and has no console to detach.
 func detachConsole() {}
+
+func openLocalPathWithOS(target string) error {
+	if runtime.GOOS == "darwin" {
+		return exec.Command("open", target).Start()
+	}
+	return exec.Command("xdg-open", target).Start()
+}

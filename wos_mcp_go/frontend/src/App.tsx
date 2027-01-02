@@ -105,6 +105,7 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<SnapshotResult | null>(null);
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [settings, setSettings] = useState<SettingsPayload | null>(null);
+  const [portInput, setPortInput] = useState("5000");
   const [showPwd, setShowPwd] = useState(false);
   const [authUsername, setAuthUsername] = useState("");
   const [authPassword, setAuthPassword] = useState("");
@@ -118,6 +119,7 @@ export default function App() {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewPage, setPreviewPage] = useState(1);
   const [previewPath, setPreviewPath] = useState("");
+  const previewReqIdRef = useRef(0);
 
   const [searchSource, setSearchSource] = useState<"cnki" | "wos">("cnki");
   const [searchType, setSearchType] = useState("主题");
@@ -129,6 +131,12 @@ export default function App() {
   const [searchHasMore, setSearchHasMore] = useState(false);
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchPaperItem[]>([]);
+  const [lastSearch, setLastSearch] = useState<{
+    source: "cnki" | "wos";
+    searchType: string;
+    query: string;
+    pageSize: number;
+  } | null>(null);
   const [downloadingIdx, setDownloadingIdx] = useState<number | null>(null);
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -160,8 +168,10 @@ export default function App() {
       setDashboard(dash);
       setMcpConfigs(cfg);
       setApiDocs(docs);
-      if (snap.auth.challenge) {
-        setChallenge(snap.auth.challenge);
+      const nextChallenge = snap.auth.challenge || null;
+      setChallenge(nextChallenge);
+      if (!nextChallenge || nextChallenge.kind === "none") {
+        setShowChallengeModal(false);
       }
     } catch (err) {
       showToast("刷新状态失败: " + String(err), false);
@@ -173,6 +183,7 @@ export default function App() {
     try {
       const s = await getApp().GetSettings();
       setSettings(s);
+      setPortInput(String(s.port || 5000));
       setAuthUsername(s.username);
       setAuthPassword("");
       setLocalRootsText((s.local_pdf_roots || []).join("\n"));
@@ -201,12 +212,20 @@ export default function App() {
     }
   }, []);
 
+  const refreshCoreRef = useRef(refreshCore);
   useEffect(() => {
-    refreshCore();
+    refreshCoreRef.current = refreshCore;
+  }, [refreshCore]);
+
+  useEffect(() => {
     loadSettings();
     loadPapers();
     loadLogs();
-  }, [refreshCore, loadSettings, loadPapers, loadLogs]);
+  }, [loadSettings, loadPapers, loadLogs]);
+
+  useEffect(() => {
+    refreshCore();
+  }, [refreshCore]);
 
   useEffect(() => {
     if (!hasNativeBridge()) return;
@@ -215,11 +234,11 @@ export default function App() {
       setLogs((prev) => [...prev.slice(-499), entry]);
     });
     const offStatus = onEvent("app:status", () => {
-      refreshCore();
+      refreshCoreRef.current();
       loadPapers();
     });
     const offAuthUpdated = onEvent("auth:updated", () => {
-      refreshCore();
+      refreshCoreRef.current();
     });
     const offChallenge = onEvent<AuthChallenge | null>("auth:challenge", (ch) => {
       setChallenge(ch || null);
@@ -228,7 +247,7 @@ export default function App() {
       } else {
         setShowChallengeModal(false);
       }
-      refreshCore();
+      refreshCoreRef.current();
     });
     return () => {
       offLog();
@@ -236,19 +255,23 @@ export default function App() {
       offAuthUpdated();
       offChallenge();
     };
-  }, [refreshCore, loadPapers]);
+  }, [loadPapers]);
 
   useEffect(() => {
     if (activeTab === "logs") {
       logEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    } else if (activeTab === "papers") {
+    }
+  }, [activeTab, logs.length]);
+
+  useEffect(() => {
+    if (activeTab === "papers") {
       loadPapers();
     } else if (activeTab === "docs") {
-      refreshCore();
+      refreshCoreRef.current();
     } else if (activeTab === "settings") {
       loadSettings();
     }
-  }, [activeTab, logs.length, loadPapers, loadSettings, refreshCore]);
+  }, [activeTab, loadPapers, loadSettings]);
 
   const barData = dashboard?.bar_data || [];
   const lineData = dashboard?.line_data || [];
@@ -328,12 +351,12 @@ export default function App() {
   }
 
   async function handleSaveCredentialsAndLogin(service: "all" | "wos" | "cnki") {
-    if (!settings) return;
     setAuthBusy(service);
     try {
-      if (authUsername.trim() && (authUsername.trim() !== settings.username || authPassword)) {
+      const currentSettings = settings ?? (await getApp().GetSettings());
+      if (authUsername.trim() && (authUsername.trim() !== currentSettings.username || authPassword)) {
         const saveRes = await getApp().SaveSettings({
-          ...settings,
+          ...currentSettings,
           username: authUsername.trim(),
           password: authPassword,
         });
@@ -382,6 +405,8 @@ export default function App() {
       setShowChallengeModal(false);
       showToast(res.message, res.ok);
       await refreshCore();
+    } catch (err) {
+      showToast(String(err), false);
     } finally {
       setAuthBusy(null);
     }
@@ -399,33 +424,45 @@ export default function App() {
   }
 
   async function handlePreviewPaper(relPath: string, page = 1) {
+    const reqId = ++previewReqIdRef.current;
+    if (relPath !== previewPath) {
+      setPaperPreview(null);
+    }
     setPreviewPath(relPath);
     setPreviewPage(page);
     setPreviewLoading(true);
     try {
       const res = await getApp().ReadPaperPreview(relPath, page, page, 12000);
+      if (reqId !== previewReqIdRef.current) return;
       setPaperPreview(res);
     } catch (err) {
+      if (reqId !== previewReqIdRef.current) return;
       showToast("预览失败: " + String(err), false);
     } finally {
-      setPreviewLoading(false);
+      if (reqId === previewReqIdRef.current) {
+        setPreviewLoading(false);
+      }
     }
   }
 
-  async function handleSearch(targetPage = 1, overrideSize?: number) {
-    if (!searchQuery.trim()) {
+  async function handleSearch(targetPage = 1, overrideSize?: number, useLastParams = false) {
+    const src = useLastParams && lastSearch ? lastSearch.source : searchSource;
+    const st = useLastParams && lastSearch ? lastSearch.searchType : searchType;
+    const q = useLastParams && lastSearch ? lastSearch.query : searchQuery.trim();
+    const size = overrideSize ?? (useLastParams && lastSearch ? lastSearch.pageSize : searchPageSize);
+    if (!q) {
       showToast("请输入检索词", false);
       return;
     }
-    const size = overrideSize ?? searchPageSize;
     setSearchBusy(true);
     try {
-      const res = await getApp().SearchPapersPage(searchSource, searchQuery.trim(), searchType, targetPage, size);
+      const res = await getApp().SearchPapersPage(src, q, st, targetPage, size);
       setSearchResults(res?.items || []);
       setSearchPage(res?.page || targetPage);
       setSearchTotal(res?.total || 0);
       setSearchTotalPages(res?.total_pages || 0);
       setSearchHasMore(Boolean(res?.has_more));
+      setLastSearch({ source: src, searchType: st, query: q, pageSize: size });
       const summary =
         res?.total && res.total > 0
           ? `共命中 ${res.total.toLocaleString()} 条，第 ${res.page} 页返回 ${(res.items || []).length} 条`
@@ -442,8 +479,9 @@ export default function App() {
   async function handleDownloadItem(item: SearchPaperItem, idx: number) {
     setDownloadingIdx(idx);
     try {
+      const effectiveSource = lastSearch?.source ?? searchSource;
       const res = await getApp().DownloadPaperUI(
-        searchSource,
+        effectiveSource,
         item.url,
         item.title,
         item.doi || item.wos_id,
@@ -462,6 +500,11 @@ export default function App() {
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
     if (!settings) return;
+    const parsedPort = Number(portInput.trim());
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      showToast("端口必须在 1 到 65535 之间", false);
+      return;
+    }
     try {
       const roots = localRootsText
         .split(/\r?\n/)
@@ -469,10 +512,11 @@ export default function App() {
         .filter(Boolean);
       const res = await getApp().SaveSettings({
         ...settings,
+        port: parsedPort,
         local_pdf_roots: roots,
       });
       showToast(res.message, res.ok);
-      setSettings((prev) => (prev ? { ...prev, password: "" } : prev));
+      setSettings((prev) => (prev ? { ...prev, port: parsedPort, password: "", api_token: "", clear_api_token: false } : prev));
       await loadSettings();
       await refreshCore();
     } catch (err) {
@@ -1278,7 +1322,10 @@ export default function App() {
                 </p>
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => getApp().OpenDownloadFolder()}
+                    onClick={async () => {
+                      const res = await getApp().OpenDownloadFolder();
+                      if (!res.ok) showToast(res.message, false);
+                    }}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs bg-white/[0.05] border border-white/[0.08] rounded-xl text-gray-200 hover:bg-white/[0.09] transition-colors"
                   >
                     <FolderOpen className="w-3.5 h-3.5" />
@@ -1339,7 +1386,10 @@ export default function App() {
                                   预览文本
                                 </button>
                                 <button
-                                  onClick={() => getApp().OpenPaperFile(f.relative_path)}
+                                  onClick={async () => {
+                                    const res = await getApp().OpenPaperFile(f.relative_path);
+                                    if (!res.ok) showToast(res.message, false);
+                                  }}
                                   className="px-2.5 py-1 rounded-lg text-[11px] bg-white/[0.05] text-gray-300 border border-white/[0.08] hover:bg-white/[0.1] transition-colors"
                                 >
                                   打开
@@ -1358,7 +1408,7 @@ export default function App() {
                     <h3 className="text-xs font-semibold text-gray-200 truncate">
                       {previewPath ? previewPath : "PDF 文本层预览"}
                     </h3>
-                    {paperPreview?.total_pages && (
+                    {paperPreview && typeof paperPreview.total_pages === "number" && paperPreview.total_pages > 0 && (
                       <div className="flex items-center gap-1.5 text-[11px] shrink-0">
                         <button
                           disabled={previewPage <= 1 || previewLoading}
@@ -1388,8 +1438,8 @@ export default function App() {
                       </div>
                     ) : paperPreview?.pages?.length ? (
                       paperPreview.pages.map((p) => p.text).join("\n\n")
-                    ) : paperPreview?.text ? (
-                      paperPreview.text
+                    ) : paperPreview?.content || paperPreview?.text ? (
+                      paperPreview.content || paperPreview.text
                     ) : (
                       <div className="flex items-center justify-center h-40 text-gray-500">
                         在左侧点击“预览文本”查看纯 Go 解析结果
@@ -1415,6 +1465,9 @@ export default function App() {
                           setSearchPageSize(50);
                         }
                         setSearchPage(1);
+                        setSearchTotal(0);
+                        setSearchTotalPages(0);
+                        setSearchHasMore(false);
                       }}
                       className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
                         searchSource === src
@@ -1432,6 +1485,9 @@ export default function App() {
                     onChange={(e) => {
                       setSearchType(e.target.value);
                       setSearchPage(1);
+                      setSearchTotal(0);
+                      setSearchTotalPages(0);
+                      setSearchHasMore(false);
                     }}
                     className="px-3 py-2 bg-gray-950/80 border border-white/[0.1] rounded-xl text-xs text-gray-200 focus:outline-none focus:border-blue-500"
                   >
@@ -1446,6 +1502,9 @@ export default function App() {
                     const nextSize = Number(e.target.value) || 20;
                     setSearchPageSize(nextSize);
                     setSearchPage(1);
+                    setSearchTotal(0);
+                    setSearchTotalPages(0);
+                    setSearchHasMore(false);
                   }}
                   title="每页显示条数"
                   className="px-3 py-2 bg-gray-950/80 border border-white/[0.1] rounded-xl text-xs text-gray-200 focus:outline-none focus:border-blue-500 tabular-nums"
@@ -1486,7 +1545,7 @@ export default function App() {
                     <div className="flex items-center gap-2 text-xs">
                       <button
                         disabled={searchBusy || searchPage <= 1}
-                        onClick={() => handleSearch(searchPage - 1)}
+                        onClick={() => handleSearch(searchPage - 1, undefined, true)}
                         className="px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-gray-200 disabled:opacity-40 transition-colors"
                       >
                         上一页
@@ -1496,7 +1555,7 @@ export default function App() {
                       </span>
                       <button
                         disabled={searchBusy || !searchHasMore}
-                        onClick={() => handleSearch(searchPage + 1)}
+                        onClick={() => handleSearch(searchPage + 1, undefined, true)}
                         className="px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-gray-200 disabled:opacity-40 transition-colors"
                       >
                         下一页
@@ -1538,22 +1597,22 @@ export default function App() {
                     ))
                   )}
                 </div>
-                {searchTotal > searchPageSize && (
+                {searchTotal > (lastSearch?.pageSize ?? searchPageSize) && (
                   <div className="px-6 py-3.5 border-t border-white/[0.06] flex items-center justify-between text-xs text-gray-400">
                     <span className="tabular-nums">
-                      第 {(searchPage - 1) * searchPageSize + 1} - {(searchPage - 1) * searchPageSize + searchResults.length} 条，共 {searchTotal.toLocaleString()} 条
+                      第 {(searchPage - 1) * (lastSearch?.pageSize ?? searchPageSize) + 1} - {(searchPage - 1) * (lastSearch?.pageSize ?? searchPageSize) + searchResults.length} 条，共 {searchTotal.toLocaleString()} 条
                     </span>
                     <div className="flex items-center gap-2">
                       <button
                         disabled={searchBusy || searchPage <= 1}
-                        onClick={() => handleSearch(searchPage - 1)}
+                        onClick={() => handleSearch(searchPage - 1, undefined, true)}
                         className="px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-gray-200 disabled:opacity-40 transition-colors"
                       >
                         上一页
                       </button>
                       <button
                         disabled={searchBusy || !searchHasMore}
-                        onClick={() => handleSearch(searchPage + 1)}
+                        onClick={() => handleSearch(searchPage + 1, undefined, true)}
                         className="px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-gray-200 disabled:opacity-40 transition-colors"
                       >
                         下一页
@@ -1586,7 +1645,10 @@ export default function App() {
                 </div>
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => getApp().OpenLogFile()}
+                    onClick={async () => {
+                      const res = await getApp().OpenLogFile();
+                      if (!res.ok) showToast(res.message, false);
+                    }}
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs bg-white/[0.05] border border-white/[0.08] text-gray-200 hover:bg-white/[0.09]"
                   >
                     <FileText className="w-3.5 h-3.5" />
@@ -1664,8 +1726,8 @@ export default function App() {
                       type="number"
                       min={1}
                       max={65535}
-                      value={settings.port}
-                      onChange={(e) => setSettings({ ...settings, port: Number(e.target.value) || 5000 })}
+                      value={portInput}
+                      onChange={(e) => setPortInput(e.target.value)}
                       className="w-full px-3.5 py-2 bg-gray-950/80 border border-white/[0.1] rounded-xl text-sm text-gray-100 tabular-nums focus:outline-none focus:border-blue-500"
                     />
                   </div>
@@ -1707,7 +1769,61 @@ export default function App() {
 
                 <div>
                   <label className="block text-xs text-gray-400 mb-1.5">
-                    允许只读访问的外部 PDF 目录（每行一个路径，留空时本机模式不限制）
+                    HTTP 接口访问令牌 (api_token，可选){" "}
+                    {settings.has_api_token && (
+                      <span className="text-emerald-400 font-normal">（已启用，留空保持不变）</span>
+                    )}
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={settings.api_token || ""}
+                      onChange={(e) =>
+                        setSettings({ ...settings, api_token: e.target.value, clear_api_token: false })
+                      }
+                      placeholder={
+                        settings.has_api_token
+                          ? "••••••••（输入新令牌覆盖）"
+                          : "开启 0.0.0.0 局域网监听时强烈建议设置"
+                      }
+                      className="flex-1 px-3.5 py-2 bg-gray-950/80 border border-white/[0.1] rounded-xl text-xs font-mono text-gray-100 placeholder-gray-600 focus:outline-none focus:border-blue-500"
+                    />
+                    {settings.has_api_token && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSettings({
+                            ...settings,
+                            api_token: "",
+                            has_api_token: false,
+                            clear_api_token: true,
+                          })
+                        }
+                        className="px-3 py-2 rounded-xl text-xs bg-rose-500/15 border border-rose-500/30 text-rose-300 hover:bg-rose-500/25 shrink-0"
+                      >
+                        清除令牌
+                      </button>
+                    )}
+                  </div>
+                  {settings.listen_public && !settings.has_api_token && !settings.api_token && (
+                    <p className="text-[11px] text-amber-300 mt-1">
+                      警告：已开启 0.0.0.0 监听但未设置访问令牌，局域网设备可直接调用接口。
+                    </p>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2.5 text-xs text-gray-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settings.restrict_local_pdf)}
+                      onChange={(e) => setSettings({ ...settings, restrict_local_pdf: e.target.checked })}
+                      className="w-4 h-4 accent-blue-600 rounded"
+                    />
+                    严格限制 read_pdf 仅访问下载沙盒与下方白名单目录（防越权读盘）
+                  </label>
+                  <label className="block text-xs text-gray-400">
+                    允许只读访问的外部 PDF 白名单目录（每行一个路径；开启严格限制或 0.0.0.0 时生效）
                   </label>
                   <textarea
                     rows={3}

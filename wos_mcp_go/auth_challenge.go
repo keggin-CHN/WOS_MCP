@@ -47,6 +47,7 @@ type AuthChallenge struct {
 
 // PendingAuthSession stores the live HTTP session waiting for user input.
 type PendingAuthSession struct {
+	mu           sync.Mutex
 	ID           string
 	Service      string // current service being authenticated ("wos" or "cnki")
 	ContinueAll  bool   // whether to proceed to CNKI after WoS succeeds
@@ -130,8 +131,17 @@ func getAuthPaused() string {
 
 func clearPendingAuth() {
 	pendingAuthMu.Lock()
+	old := pendingAuth
 	pendingAuth = nil
 	pendingAuthMu.Unlock()
+	if old != nil {
+		if old.Client != nil && old.Client.client != nil {
+			old.Client.client.CloseIdleConnections()
+		}
+		if old.CnkiClient != nil && old.CnkiClient.session != nil && old.CnkiClient != cnkiClient {
+			old.CnkiClient.session.CloseIdleConnections()
+		}
+	}
 }
 
 func setPendingAuth(p *PendingAuthSession) {
@@ -143,9 +153,14 @@ func setPendingAuth(p *PendingAuthSession) {
 	}
 }
 
+const pendingAuthTTL = 15 * time.Minute
+
 func getPendingAuth() *PendingAuthSession {
 	pendingAuthMu.Lock()
 	defer pendingAuthMu.Unlock()
+	if pendingAuth != nil && !pendingAuth.CreatedAt.IsZero() && time.Since(pendingAuth.CreatedAt) > pendingAuthTTL {
+		pendingAuth = nil
+	}
 	return pendingAuth
 }
 
@@ -153,6 +168,8 @@ func (p *PendingAuthSession) ToPublic() *AuthChallenge {
 	if p == nil {
 		return nil
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	svc := p.Service
 	if p.ContinueAll {
 		svc = "all"
@@ -236,9 +253,15 @@ func normalizeCookiePath(p string) string {
 		return "/"
 	}
 	if !strings.HasPrefix(p, "/") {
-		return "/" + p
+		p = "/" + p
 	}
 	return p
+}
+
+func sameCookiePathIgnoreTrailingSlash(a, b string) bool {
+	na := strings.TrimRight(normalizeCookiePath(a), "/")
+	nb := strings.TrimRight(normalizeCookiePath(b), "/")
+	return na == nb
 }
 
 // defaultCookiePath mirrors RFC 6265 §5.1.4 default-path computation.
@@ -386,8 +409,29 @@ var ssoProbeURLs = []string{
 
 func loadPersistedSSOCookies(cfg Config, now time.Time) (active []PersistedCookie, expired []PersistedCookie) {
 	seen := make(map[string]bool)
-	if rawList, ok := cfg["sso_cookies"].([]interface{}); ok {
-		for _, item := range rawList {
+	appendCookie := func(pc PersistedCookie) {
+		if !isTrackedSSOHost(pc.Host) || pc.Name == "" || pc.Value == "" {
+			return
+		}
+		pc.Host = strings.ToLower(pc.Host)
+		pc.Path = normalizeCookiePath(pc.Path)
+		if pc.isExpired(now) {
+			expired = append(expired, pc)
+			return
+		}
+		k := pc.key()
+		if !seen[k] {
+			seen[k] = true
+			active = append(active, pc)
+		}
+	}
+	switch raw := cfg["sso_cookies"].(type) {
+	case []PersistedCookie:
+		for _, pc := range raw {
+			appendCookie(pc)
+		}
+	case []interface{}:
+		for _, item := range raw {
 			m, ok := item.(map[string]interface{})
 			if !ok {
 				continue
@@ -395,33 +439,21 @@ func loadPersistedSSOCookies(cfg Config, now time.Time) (active []PersistedCooki
 			host, _ := m["host"].(string)
 			name, _ := m["name"].(string)
 			val, _ := m["value"].(string)
-			if !isTrackedSSOHost(host) || name == "" || val == "" {
-				continue
-			}
 			domain, _ := m["domain"].(string)
 			path, _ := m["path"].(string)
 			exp, _ := m["expires_at"].(string)
 			sec, _ := m["secure"].(bool)
 			httpOnly, _ := m["http_only"].(bool)
-			pc := PersistedCookie{
-				Host:      strings.ToLower(host),
+			appendCookie(PersistedCookie{
+				Host:      host,
 				Name:      name,
 				Value:     val,
 				Domain:    domain,
-				Path:      normalizeCookiePath(path),
+				Path:      path,
 				ExpiresAt: exp,
 				Secure:    sec,
 				HttpOnly:  httpOnly,
-			}
-			if pc.isExpired(now) {
-				expired = append(expired, pc)
-				continue
-			}
-			k := pc.key()
-			if !seen[k] {
-				seen[k] = true
-				active = append(active, pc)
-			}
+			})
 		}
 	}
 	// Backward compatibility: migrate legacy flat uia_cookies map for names not
@@ -491,15 +523,26 @@ func mergeSSOCookies(existing []PersistedCookie, events []trackedCookieEvent, ja
 		pc.Path = normalizeCookiePath(pc.Path)
 		k := pc.key()
 		if ev.Deleted || pc.isExpired(now) {
-			if _, ok := merged[k]; ok {
-				deleted = append(deleted, fmt.Sprintf("%s%s %s", pc.Host, pc.Path, pc.Name))
+			for mk, cur := range merged {
+				if cur.Host == pc.Host && cur.Name == pc.Name && sameCookiePathIgnoreTrailingSlash(cur.Path, pc.Path) {
+					deleted = append(deleted, fmt.Sprintf("%s%s %s", cur.Host, cur.Path, cur.Name))
+					delete(merged, mk)
+					delete(memMerged, mk)
+					if byHostName[pc.Host+"|"+pc.Name] == mk {
+						delete(byHostName, pc.Host+"|"+pc.Name)
+					}
+				}
 			}
-			delete(merged, k)
 			delete(memMerged, k)
-			if byHostName[pc.Host+"|"+pc.Name] == k {
-				delete(byHostName, pc.Host+"|"+pc.Name)
-			}
 			continue
+		}
+		// Remove any stale trailing-slash twin (e.g. /authserver vs /authserver/)
+		// so updating a cookie never leaves duplicate old+new entries behind.
+		for mk, cur := range merged {
+			if mk != k && cur.Host == pc.Host && cur.Name == pc.Name && sameCookiePathIgnoreTrailingSlash(cur.Path, pc.Path) {
+				delete(merged, mk)
+				delete(memMerged, mk)
+			}
 		}
 		memMerged[k] = pc
 		if !isTransientSessionCookie(pc.Name, pc.ExpiresAt) {
@@ -590,24 +633,25 @@ func captureSSOCookiesWithTracker(jar http.CookieJar, tracker *ssoCookieTracker)
 		}
 	}
 
-	cfg := LoadConfig()
-	existing, expired := loadPersistedSSOCookies(cfg, now)
-	if len(expired) > 0 {
-		log.Printf("[SSO Cookie] 已清理过期的本地 Cookie: %s\n", formatCookieSummary(expired))
-	}
-	persisted, memSnap, deleted := mergeSSOCookies(existing, events, probed, now)
-	if len(deleted) > 0 {
-		log.Printf("[SSO Cookie] 服务端已清除/过期 Cookie: %s\n", strings.Join(deleted, " | "))
-	}
+	var persisted, memSnap []PersistedCookie
+	var deleted []string
+	var expired []PersistedCookie
+	shouldSave := false
 
-	if len(memSnap) > 0 {
-		sharedSSOMu.Lock()
-		sharedSSOCookies = memSnap
-		sharedSSOAt = time.Now()
-		sharedSSOMu.Unlock()
-	}
-
-	if len(persisted) > 0 || len(deleted) > 0 || len(expired) > 0 {
+	saveErr := UpdateConfig(func(cfg Config) error {
+		var existing []PersistedCookie
+		existing, expired = loadPersistedSSOCookies(cfg, now)
+		if len(expired) > 0 {
+			log.Printf("[SSO Cookie] 已清理过期的本地 Cookie: %s\n", formatCookieSummary(expired))
+		}
+		persisted, memSnap, deleted = mergeSSOCookies(existing, events, probed, now)
+		if len(deleted) > 0 {
+			log.Printf("[SSO Cookie] 服务端已清除/过期 Cookie: %s\n", strings.Join(deleted, " | "))
+		}
+		if len(persisted) == 0 && len(deleted) == 0 && len(expired) == 0 {
+			return errNoConfigWrite
+		}
+		shouldSave = true
 		cfg["sso_cookies"] = persisted
 		legacyUIA := make(map[string]string)
 		for _, pc := range persisted {
@@ -620,8 +664,19 @@ func captureSSOCookiesWithTracker(jar http.CookieJar, tracker *ssoCookieTracker)
 		} else {
 			delete(cfg, "uia_cookies")
 		}
-		if err := SaveConfig(cfg); err != nil {
-			log.Printf("[SSO Cookie] 持久化失败: %v\n", err)
+		return nil
+	})
+
+	if len(memSnap) > 0 {
+		sharedSSOMu.Lock()
+		sharedSSOCookies = memSnap
+		sharedSSOAt = time.Now()
+		sharedSSOMu.Unlock()
+	}
+
+	if shouldSave {
+		if saveErr != nil {
+			log.Printf("[SSO Cookie] 持久化失败: %v\n", saveErr)
 		} else {
 			log.Printf("[SSO Cookie] 已捕获并持久化 %d 个 Cookie: %s\n", len(persisted), formatCookieSummary(persisted))
 		}
@@ -751,8 +806,33 @@ func buildDeviceTrustPending(client *WosLoginClient, pageURL string, doc *goquer
 	}
 }
 
+// isAllowedCASFormAction ensures CAS credential / 2FA / captcha / device-trust
+// POSTs stay on https://uia.njfu.edu.cn (or the same loopback host in unit tests).
+func isAllowedCASFormAction(pageURL, actionURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(actionURL))
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if u.Scheme == "https" && host == "uia.njfu.edu.cn" {
+		return true
+	}
+	if pageURL != "" {
+		if pu, err2 := url.Parse(pageURL); err2 == nil &&
+			(u.Scheme == "http" || u.Scheme == "https") &&
+			strings.EqualFold(pu.Hostname(), host) &&
+			(host == "127.0.0.1" || host == "localhost" || host == "::1") {
+			return true
+		}
+	}
+	return false
+}
+
 // submitDeviceTrustChoice submits either trustDevice or trustOnce to CAS WebFlow.
 func submitDeviceTrustChoice(p *PendingAuthSession, trust bool) (*http.Response, string, *goquery.Document, error) {
+	if p == nil || p.Client == nil {
+		return nil, "", nil, errors.New("当前没有待处理的设备信任会话")
+	}
 	data := url.Values{}
 	for k, vals := range p.Fields {
 		for _, v := range vals {
@@ -772,7 +852,10 @@ func submitDeviceTrustChoice(p *PendingAuthSession, trust bool) (*http.Response,
 	if action == "" {
 		action = p.PageURL
 	}
-	log.Printf("[CAS DeviceTrust] 提交设备信任选择: event=%s action=%s\n", eventID, action)
+	if !isAllowedCASFormAction(p.PageURL, action) {
+		return nil, "", nil, errors.New("refusing to submit device trust choice to untrusted host")
+	}
+	log.Printf("[CAS DeviceTrust] 提交设备信任选择: event=%s action=%s\n", eventID, redactURLForLog(action))
 	req, err := http.NewRequest("POST", action, strings.NewReader(data.Encode()))
 	if err != nil {
 		return nil, "", nil, err
@@ -852,6 +935,9 @@ func extractDoubleAuthSendURL(pageURL string, doc *goquery.Document) string {
 				path = "/authserver" + path
 			}
 			full := resolveAction(pageURL, path)
+			if !isAllowedCASFormAction(pageURL, full) {
+				continue
+			}
 			lower := strings.ToLower(path)
 			if strings.Contains(lower, "sendsms_double") || strings.Contains(lower, "senddouble") || strings.Contains(lower, "doubleauth") {
 				chosen = full
@@ -1072,6 +1158,7 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 	}
 
 	username := strings.TrimSpace(p.Client.username)
+	p.mu.Lock()
 	if phone := strings.TrimSpace(phoneOverride); phone != "" && p.Phone == "" {
 		p.Phone = phone
 	}
@@ -1084,9 +1171,14 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 	if doubleType == "" {
 		doubleType = "1"
 	}
+	eventID := p.EventID
+	codeField := p.CodeField
+	sendURL := p.SendURL
+	pageURL := p.PageURL
+	p.mu.Unlock()
 
-	isDoubleFactor := p.EventID == "doubleSubmit" || p.CodeField == "smsCode" || p.CodeField == "smscode" ||
-		strings.Contains(strings.ToLower(p.SendURL), "sendsms_double")
+	isDoubleFactor := eventID == "doubleSubmit" || codeField == "smsCode" || codeField == "smscode" ||
+		strings.Contains(strings.ToLower(sendURL), "sendsms_double")
 
 	type candidate struct {
 		endpoint string
@@ -1098,15 +1190,15 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 
 	if isDoubleFactor {
 		endpoint := "https://uia.njfu.edu.cn/authserver/smsLogin/sendSms_double"
-		if strings.Contains(strings.ToLower(p.SendURL), "sendsms_double") ||
-			strings.Contains(strings.ToLower(p.SendURL), "senddouble") ||
-			strings.Contains(strings.ToLower(p.SendURL), "doubleauth") {
-			endpoint = p.SendURL
+		if strings.Contains(strings.ToLower(sendURL), "sendsms_double") ||
+			strings.Contains(strings.ToLower(sendURL), "senddouble") ||
+			strings.Contains(strings.ToLower(sendURL), "doubleauth") {
+			endpoint = sendURL
 		}
 		d := url.Values{}
 		d.Set("request_username", username)
 		d.Set("type", doubleType)
-		ref := p.PageURL
+		ref := pageURL
 		if ref == "" {
 			ref = "https://uia.njfu.edu.cn/authserver/login"
 		}
@@ -1120,7 +1212,7 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 		endpoint: "https://uia.njfu.edu.cn/authserver/getDynamicCode.do",
 		data:     dyn,
 		mode:     "dynamic",
-		referer:  p.PageURL,
+		referer:  pageURL,
 	})
 
 	var lastErrMsg string
@@ -1178,9 +1270,11 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 					if m != "" {
 						hint = fmt.Sprintf("%s（%s）", hint, m)
 					}
+					p.mu.Lock()
 					p.DynamicSent = true
 					p.DynamicHint = hint
 					p.Message = hint
+					p.mu.Unlock()
 					return true, hint, m, nil
 				}
 				errText, _ := rawMap["errormsg"].(string)
@@ -1210,9 +1304,11 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 					if m != "" {
 						hint = fmt.Sprintf("%s（%s）", hint, m)
 					}
+					p.mu.Lock()
 					p.DynamicSent = true
 					p.DynamicHint = hint
 					p.Message = hint
+					p.mu.Unlock()
 					return true, retMsg, m, nil
 				}
 				if retMsg == "" {
@@ -1230,9 +1326,11 @@ func sendDynamicCodeOnPending(p *PendingAuthSession, phoneOverride string) (ok b
 				if msgStr == "" {
 					msgStr = "验证码已发送"
 				}
+				p.mu.Lock()
 				p.DynamicSent = true
 				p.DynamicHint = msgStr
 				p.Message = msgStr
+				p.mu.Unlock()
 				return true, msgStr, displayPhone, nil
 			}
 		}
@@ -1400,7 +1498,7 @@ func extractJSRedirect(pageURL string, doc *goquery.Document) string {
 		}
 		target := resolveAction(pageURL, raw)
 		u, err := url.Parse(target)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		if err != nil || u.Scheme != "https" || u.User != nil {
 			continue
 		}
 		if !hostAllowedForRedirect(u.Hostname()) {
@@ -1440,6 +1538,9 @@ func extractCasSalt(form *goquery.Selection, body string) string {
 // submitDynamicCodeResponse posts the user-supplied dynamic/SMS/OTP code on the
 // pending CAS session and resumes SSO traversal.
 func submitDynamicCodeResponse(p *PendingAuthSession, dynamicCode string) (*http.Response, string, *goquery.Document, error) {
+	if p == nil || p.Client == nil {
+		return nil, "", nil, errors.New("当前没有待处理的二次验证会话")
+	}
 	code := strings.TrimSpace(dynamicCode)
 	if code == "" {
 		return nil, "", nil, errors.New("动态验证码不能为空")
@@ -1488,7 +1589,10 @@ func submitDynamicCodeResponse(p *PendingAuthSession, dynamicCode string) (*http
 	if action == "" {
 		action = p.PageURL
 	}
-	log.Printf("[CAS 2FA] 提交动态码: action=%s field=%s event=%s\n", action, field, eventID)
+	if !isAllowedCASFormAction(p.PageURL, action) {
+		return nil, "", nil, errors.New("refusing to submit dynamic code to untrusted host")
+	}
+	log.Printf("[CAS 2FA] 提交动态码: action=%s field=%s event=%s\n", redactURLForLog(action), field, eventID)
 	req, err := http.NewRequest("POST", action, strings.NewReader(data.Encode()))
 	if err != nil {
 		return nil, "", nil, err
@@ -1509,6 +1613,9 @@ func submitDynamicCodeResponse(p *PendingAuthSession, dynamicCode string) (*http
 // submitCaptchaResponse posts the user-supplied captcha code along with the
 // encrypted CAS credentials and resumes SSO traversal.
 func submitCaptchaResponse(p *PendingAuthSession, captchaCode string) (*http.Response, string, *goquery.Document, error) {
+	if p == nil || p.Client == nil {
+		return nil, "", nil, errors.New("当前没有待处理的图形验证码会话")
+	}
 	code := strings.TrimSpace(captchaCode)
 	if code == "" {
 		return nil, "", nil, errors.New("图形验证码不能为空")
@@ -1534,7 +1641,10 @@ func submitCaptchaResponse(p *PendingAuthSession, captchaCode string) (*http.Res
 	if action == "" {
 		action = p.PageURL
 	}
-	log.Printf("[CAS Captcha] 提交图形验证码登录: action=%s salt=%v\n", action, p.Salt != "")
+	if !isAllowedCASFormAction(p.PageURL, action) {
+		return nil, "", nil, errors.New("refusing to submit captcha credentials to untrusted host")
+	}
+	log.Printf("[CAS Captcha] 提交图形验证码登录: action=%s salt=%v\n", redactURLForLog(action), p.Salt != "")
 	req, err := http.NewRequest("POST", action, strings.NewReader(data.Encode()))
 	if err != nil {
 		return nil, "", nil, err

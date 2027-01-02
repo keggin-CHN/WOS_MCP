@@ -33,11 +33,15 @@ export function AuthChallengeModal({ challenge, onClose, onUpdated }: Props) {
 
   useEffect(() => {
     setCode("");
+    setCooldown(0);
     setPhoneInput(challenge.phone || "");
+  }, [challenge.id, challenge.kind, challenge.phone]);
+
+  useEffect(() => {
     if (challenge.message) {
       setFeedback({ text: challenge.message, ok: challenge.dynamic_sent });
     }
-  }, [challenge.id, challenge.kind, challenge.phone, challenge.message, challenge.dynamic_sent]);
+  }, [challenge.id, challenge.kind, challenge.message, challenge.dynamic_sent]);
 
   useEffect(() => {
     if (cooldown <= 0) return;

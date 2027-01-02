@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -59,6 +60,7 @@ var (
 	activityMu      sync.Mutex
 	activityLoaded  bool
 	activityEntries []ActivityEntry
+	activitySeq     uint64
 
 	logRingMu     sync.Mutex
 	logRingSeq    int64
@@ -80,6 +82,7 @@ func loadActivitiesLocked() {
 	if err != nil {
 		return
 	}
+	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
 	_ = json.Unmarshal(data, &activityEntries)
 }
 
@@ -88,13 +91,16 @@ func saveActivitiesLocked() {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(activityFilePath(), data, 0644)
+	_ = writeFileAtomic(activityFilePath(), data, 0600)
 }
 
 func RecordActivity(kind, service, title, detail string, durationMS int64, status string) {
 	now := time.Now()
+
+	activityMu.Lock()
+	activitySeq++
 	entry := ActivityEntry{
-		ID:         fmt.Sprintf("ACT-%d", now.UnixMilli()%1000000),
+		ID:         fmt.Sprintf("ACT-%d-%d", now.UnixMilli()%1000000, activitySeq),
 		Timestamp:  now.Format("2006-01-02 15:04:05"),
 		UnixMS:     now.UnixMilli(),
 		Type:       kind,
@@ -104,8 +110,6 @@ func RecordActivity(kind, service, title, detail string, durationMS int64, statu
 		DurationMS: durationMS,
 		Status:     status,
 	}
-
-	activityMu.Lock()
 	loadActivitiesLocked()
 	activityEntries = append([]ActivityEntry{entry}, activityEntries...)
 	if len(activityEntries) > maxActivityEntries {

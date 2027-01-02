@@ -36,10 +36,24 @@ func newCookieJar() (http.CookieJar, error) {
 // We clone Chrome's ClientHello but strip h2 from ALPN so the server
 // falls back to HTTP/1.1 which our transport can handle.
 func newUTLSTransport() *http.Transport {
+	return newUTLSTransportWithDialer(nil)
+}
+
+func newUTLSTransportWithDialer(customDial func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Transport {
+	baseDial := customDial
+	if baseDial == nil {
+		dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = dialer.DialContext
+	}
 	return &http.Transport{
-		ForceAttemptHTTP2: false,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DialContext:           baseDial,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := net.DialTimeout(network, addr, 15*time.Second)
+			conn, err := baseDial(ctx, network, addr)
 			if err != nil {
 				return nil, err
 			}
@@ -228,7 +242,7 @@ func (t *locationSanitizingTransport) RoundTrip(req *http.Request) (*http.Respon
 	if loc := resp.Header.Get("Location"); loc != "" {
 		sanitized := sanitizeLocationHeader(loc)
 		if sanitized != loc {
-			log.Printf("[Transport] Sanitized malformed Location header:\n  Before: %s\n  After:  %s\n", loc, sanitized)
+			log.Printf("[Transport] Sanitized malformed Location header:\n  Before: %s\n  After:  %s\n", redactURLForLog(loc), redactURLForLog(sanitized))
 			resp.Header.Set("Location", sanitized)
 		}
 	}
@@ -244,9 +258,12 @@ func sanitizeLocationHeader(loc string) string {
 		return loc
 	}
 
-	// 1. Strip JS undefined/null concatenation artifacts
-	loc = strings.ReplaceAll(loc, "undefinednull", "")
-	loc = strings.ReplaceAll(loc, "undefined", "")
+	// 1. Strip JS undefined/null artifacts concatenated directly after the host
+	// without corrupting valid query parameters or paths containing "undefined".
+	reHostArtifact := regexp.MustCompile(`^(https?://[^/?#&]+?)(?:undefinednull|undefined)([/?#&].*)?$`)
+	if m := reHostArtifact.FindStringSubmatch(loc); len(m) > 1 {
+		loc = m[1] + m[2]
+	}
 
 	// 2. Fix missing / or ? between host and query parameters
 	// e.g. "https://www.webofknowledge.com&referrer=..." -> "https://www.webofknowledge.com/?referrer=..."
@@ -337,7 +354,7 @@ func (c *WosLoginClient) installSIDRedirectHook() {
 		}
 		if s := extractSID(req.URL.String()); s != "" {
 			c.capturedSID = s
-			log.Printf("Captured SID from redirect: %s\n", s)
+			log.Printf("Captured SID from redirect: %s\n", maskSecret(s))
 		}
 		return nil
 	}
@@ -452,7 +469,12 @@ func casFields(form *goquery.Selection) url.Values {
 		case "radio":
 			radios[name] = append(radios[name], val)
 		case "checkbox":
-			data.Add(name, val)
+			if _, checked := s.Attr("checked"); checked {
+				if val == "" {
+					val = "on"
+				}
+				data.Add(name, val)
+			}
 		default:
 			data.Set(name, val)
 		}
@@ -498,7 +520,7 @@ func formButton(form *goquery.Selection) string {
 func isSSOAutoForm(form *goquery.Selection, pageURL string) bool {
 	action := resolveAction(pageURL, selValue(form, "action"))
 	u, err := url.Parse(action)
-	if err != nil || !hostAllowedForSSO(u.Hostname()) {
+	if err != nil || u.Scheme != "https" || u.User != nil || !hostAllowedForSSO(u.Hostname()) {
 		return false
 	}
 	if strings.EqualFold(u.Hostname(), "uia.njfu.edu.cn") {
@@ -562,6 +584,9 @@ func (c *WosLoginClient) casLogin(pageURL, body string, doc *goquery.Document) (
 		return nil, "", nil, errors.New("CAS login form not found")
 	}
 	action := resolveAction(pageURL, selValue(form, "action"))
+	if !isAllowedCASFormAction(pageURL, action) {
+		return nil, "", nil, fmt.Errorf("refusing to submit CAS credentials to untrusted form action")
+	}
 
 	data := casFields(form)
 
@@ -578,7 +603,7 @@ func (c *WosLoginClient) casLogin(pageURL, body string, doc *goquery.Document) (
 	data.Set("username", strings.TrimSpace(c.username))
 	data.Set("password", encPwd)
 
-	log.Printf("CAS login: action=%s salt=%v fields=%v\n", action, salt != "", fieldNames(data))
+	log.Printf("CAS login: action=%s salt=%v fields=%v\n", redactURLForLog(action), salt != "", fieldNames(data))
 	req, err := http.NewRequest("POST", action, strings.NewReader(data.Encode()))
 	if err != nil {
 		return nil, "", nil, err
@@ -639,18 +664,21 @@ func (c *WosLoginClient) completeSSO(resp *http.Response, body string, doc *goqu
 }
 
 func (c *WosLoginClient) completeSSOFrom(resp *http.Response, body string, doc *goquery.Document, casAttempted bool) (*http.Response, string, *goquery.Document, error) {
-	if resp == nil || doc == nil {
+	if resp == nil || resp.Request == nil || resp.Request.URL == nil || doc == nil {
 		return resp, body, doc, errors.New("empty SSO response")
 	}
 
 	visitedRedirects := map[string]int{}
 	for step := 0; step < 15; step++ {
+		if resp == nil || resp.Request == nil || resp.Request.URL == nil {
+			return resp, body, doc, errors.New("empty SSO response")
+		}
 		pageURL := resp.Request.URL.String()
 
 		// 0. Check CAS "new device detected / trust this device" prompt first.
 		if isCasDeviceTrustPage(pageURL, body, doc) {
 			pending := buildDeviceTrustPending(c, pageURL, doc)
-			log.Printf("SSO step %d: CAS device trust prompt detected on %s\n", step+1, pageURL)
+			log.Printf("SSO step %d: CAS device trust prompt detected on %s\n", step+1, redactURLForLog(pageURL))
 			return resp, body, doc, &AuthChallengeError{Pending: pending}
 		}
 
@@ -658,7 +686,7 @@ func (c *WosLoginClient) completeSSOFrom(resp *http.Response, body string, doc *
 		// generic SSO form auto-submit, since casDynamicLoginForm also has execution.
 		if isCasDynamicCodePage(pageURL, doc) {
 			pending := buildDynamicPending(c, pageURL, doc)
-			log.Printf("SSO step %d: CAS dynamic code required on %s (field=%s)\n", step+1, pageURL, pending.CodeField)
+			log.Printf("SSO step %d: CAS dynamic code required on %s (field=%s)\n", step+1, redactURLForLog(pageURL), pending.CodeField)
 			return resp, body, doc, &AuthChallengeError{Pending: pending}
 		}
 
@@ -689,7 +717,7 @@ func (c *WosLoginClient) completeSSOFrom(resp *http.Response, body string, doc *
 				if capErr != nil {
 					return resp, body, doc, fmt.Errorf("CAS login requires captcha: %w", capErr)
 				}
-				log.Printf("SSO step %d: CAS captcha required on %s\n", step+1, pageURL)
+				log.Printf("SSO step %d: CAS captcha required on %s\n", step+1, redactURLForLog(pageURL))
 				return resp, body, doc, &AuthChallengeError{Pending: pending}
 			}
 			casAttempted = true
@@ -704,7 +732,7 @@ func (c *WosLoginClient) completeSSOFrom(resp *http.Response, body string, doc *
 		// 3. Auto-submittable Shibboleth/SAML/IdP interstitial form.
 		form := findSSOAutoForm(doc, pageURL)
 		if form != nil {
-			log.Printf("SSO step %d: auto-submitting form on %s\n", step+1, pageURL)
+			log.Printf("SSO step %d: auto-submitting form on %s\n", step+1, redactURLForLog(pageURL))
 			var err error
 			resp, body, doc, err = c.submitAutoForm(form, pageURL)
 			if err != nil {
@@ -716,7 +744,7 @@ func (c *WosLoginClient) completeSSOFrom(resp *http.Response, body string, doc *
 		// 4. Safe JS or meta-refresh redirect (used by updated authcenter callbacks).
 		if target := extractJSRedirect(pageURL, doc); target != "" && visitedRedirects[target] < 2 {
 			visitedRedirects[target]++
-			log.Printf("SSO step %d: following JS/meta redirect to %s\n", step+1, target)
+			log.Printf("SSO step %d: following JS/meta redirect to %s\n", step+1, redactURLForLog(target))
 			req, err := http.NewRequest("GET", target, nil)
 			if err != nil {
 				return resp, body, doc, err
@@ -744,6 +772,9 @@ func (c *WosLoginClient) completeSSOFrom(resp *http.Response, body string, doc *
 }
 
 func (c *WosLoginClient) finishWosLogin(resp *http.Response, body string, doc *goquery.Document) (string, map[string]string, error) {
+	if resp == nil || resp.Request == nil || resp.Request.URL == nil {
+		return "", nil, errors.New("empty WoS login response")
+	}
 	finalURL := resp.Request.URL.String()
 	if isCasDynamicCodePage(finalURL, doc) {
 		return "", nil, &AuthChallengeError{Pending: buildDynamicPending(c, finalURL, doc)}
@@ -775,10 +806,10 @@ func (c *WosLoginClient) finishWosLogin(resp *http.Response, body string, doc *g
 	}
 
 	if sid == "" {
-		return "", nil, fmt.Errorf("failed to extract SID from final URL: %s", finalURL)
+		return "", nil, fmt.Errorf("failed to extract SID from final URL: %s", redactURLForLog(finalURL))
 	}
 
-	log.Printf("=== Login Success! SID=%s (landed on %s) ===\n", maskSecret(sid), finalURL)
+	log.Printf("=== Login Success! SID=%s (landed on %s) ===\n", maskSecret(sid), redactURLForLog(finalURL))
 	captureSSOCookiesWithTracker(c.client.Jar, c.cookieTracker)
 
 	cookies := make(map[string]string)
@@ -810,7 +841,7 @@ func (c *WosLoginClient) Login() (string, map[string]string, error) {
 		if c.capturedSID != "" || extractSID(resp.Request.URL.String()) != "" || extractSID(body) != "" {
 			return c.finishWosLogin(resp, body, doc)
 		}
-		return "", nil, fmt.Errorf("SAMLRequest form not found at %s", resp.Request.URL)
+		return "", nil, fmt.Errorf("SAMLRequest form not found at %s", redactURLForLog(resp.Request.URL.String()))
 	}
 
 	form := findSSOAutoForm(doc, resp.Request.URL.String())

@@ -314,6 +314,15 @@ func matchTemplate(bg, tmpl [][]uint8) (int, int) {
 // solveSliderOffset takes two base64-decoded images and returns the X offset.
 // This is a pure Go port of the Python OpenCV-based slider solver.
 func solveSliderOffset(bgImg, sliderImg image.Image) int {
+	if bgImg == nil || sliderImg == nil {
+		return 0
+	}
+	bgB, slB := bgImg.Bounds(), sliderImg.Bounds()
+	if bgB.Dx() <= 0 || bgB.Dy() <= 0 || slB.Dx() <= 0 || slB.Dy() <= 0 ||
+		bgB.Dx() > 2048 || bgB.Dy() > 2048 || bgB.Dx()*bgB.Dy() > 1_000_000 ||
+		slB.Dx() > 2048 || slB.Dy() > 2048 || slB.Dx()*slB.Dy() > 1_000_000 {
+		return 0
+	}
 	bgGray := toGray(bgImg)
 	sliderGray := toGray(sliderImg)
 

@@ -107,6 +107,14 @@ func loadPDF(ctx context.Context, path string, info os.FileInfo) (doc *pdfDocume
 		return nil, err
 	}
 	defer f.Close()
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fdInfo.Mode().IsRegular() || fdInfo.Size() > maxPaperBytes {
+		return nil, fmt.Errorf("expected a regular file no larger than %s", FormatFileSize(maxPaperBytes))
+	}
+	info = fdInfo
 	header := make([]byte, 1024)
 	n, readErr := f.ReadAt(header, 0)
 	if readErr != nil && readErr != io.EOF {
@@ -240,9 +248,20 @@ func ReadPaper(ctx context.Context, filePath string, opts ReadOptions) (*PaperCo
 		if opts.StartPage != 1 || opts.EndPage != 0 {
 			return nil, fmt.Errorf("start_page/end_page apply only to PDFs; use offset for text files")
 		}
-		data, err := os.ReadFile(path)
+		if info.Size() > maxPDFTextBytes {
+			return nil, fmt.Errorf("text file exceeds %s; split the file before reading", FormatFileSize(maxPDFTextBytes))
+		}
+		f, err := os.Open(path)
 		if err != nil {
 			return nil, err
+		}
+		data, err := io.ReadAll(io.LimitReader(f, maxPDFTextBytes+1))
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > maxPDFTextBytes {
+			return nil, fmt.Errorf("text file exceeds %s; split the file before reading", FormatFileSize(maxPDFTextBytes))
 		}
 		if !utf8.Valid(data) {
 			return nil, fmt.Errorf("text file must be UTF-8 encoded")

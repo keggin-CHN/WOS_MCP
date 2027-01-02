@@ -31,7 +31,7 @@ func paperReadingTool(name, description string) mcp.Tool {
 
 func integerArg(args map[string]any, name string, fallback, low, high int) (int, error) {
 	raw, present := args[name]
-	if !present {
+	if !present || raw == nil {
 		return fallback, nil
 	}
 	var n float64
@@ -128,7 +128,7 @@ func metadataResult(text string, next ...ToolCall) *mcp.CallToolResult {
 
 func downloadReadOptions(args map[string]any) (bool, int, error) {
 	extract := true
-	if raw, present := args["extract_text"]; present {
+	if raw, present := args["extract_text"]; present && raw != nil {
 		value, ok := raw.(bool)
 		if !ok {
 			return false, 0, fmt.Errorf("extract_text must be a boolean")

@@ -15,6 +15,7 @@ import (
 	_ "image/png"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -71,11 +72,13 @@ type CnkiResult struct {
 
 // CnkiSearchPage represents one paginated CNKI search response.
 type CnkiSearchPage struct {
-	Results  []CnkiResult
-	Total    int
-	Page     int
-	PageSize int
-	HasMore  bool
+	Results      []CnkiResult
+	Total        int
+	Page         int
+	PageSize     int
+	NextPage     int
+	NextPageSize int
+	HasMore      bool
 }
 
 var cnkiSearchTypeMap = map[string]string{
@@ -127,6 +130,12 @@ func parseCnkiTotal(doc *goquery.Document) int {
 		}
 	}
 	if txt := strings.TrimSpace(doc.Find(".pagerTitleCell").First().Text()); txt != "" {
+		reTotal := regexp.MustCompile(`共(?:找到|计)?\s*([\d,]+(?:\.\d+)?)\s*(万)?`)
+		if m := reTotal.FindStringSubmatch(txt); len(m) >= 2 {
+			if n := parseVal(m[0]); n > 0 {
+				return n
+			}
+		}
 		if n := parseVal(txt); n > 0 {
 			return n
 		}
@@ -178,7 +187,6 @@ var cnkiDomains = []string{
 	"https://bar.cnki.net",
 	"https://docdown.cnki.net",
 	"https://cnki.net",
-	"https://.cnki.net",
 	"https://fsso.cnki.net",
 	"https://login.cnki.net",
 	"https://au.cnki.net",
@@ -256,16 +264,48 @@ func (c *CnkiClient) ensureSession() error {
 		}
 	}
 
-	// Validate the session is actually usable (responds and not forced to login).
-	if hasSID && hasLID {
-		req, _ := http.NewRequest("GET", "https://kns.cnki.net/kns8s/AdvSearch", nil)
+	// Validate the session is actually usable (responds and not forced to login or captcha).
+	verifyAdvSearch := func() bool {
+		req, err := http.NewRequest("GET", "https://kns.cnki.net/kns8s/AdvSearch", nil)
+		if err != nil {
+			return false
+		}
 		req.Header.Set("User-Agent", userAgent)
 		resp, err := c.session.Do(req)
-		if err == nil {
-			resp.Body.Close()
-			finalURL := resp.Request.URL.String()
-			if resp.StatusCode == 200 && strings.Contains(finalURL, "kns.cnki.net") {
-				return nil
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		finalURL := strings.ToLower(resp.Request.URL.String())
+		return resp.StatusCode == 200 &&
+			strings.Contains(finalURL, "kns.cnki.net") &&
+			!strings.Contains(finalURL, "verify/home") &&
+			!strings.Contains(finalURL, "login")
+	}
+
+	if hasSID && hasLID {
+		if verifyAdvSearch() {
+			return nil
+		}
+		// In-memory cookies may be older than a freshly-persisted login from another
+		// client instance; reload from config.json and re-verify once before SSO.
+		if cookieMap, ok := cfg["cnki_cookies"].(map[string]interface{}); ok && len(cookieMap) > 0 {
+			cfgLID, _ := cookieMap["LID"].(string)
+			cfgSID, _ := cookieMap["SID_kns_new"].(string)
+			memLID, memSID := "", ""
+			for _, ck := range c.session.Jar.Cookies(u) {
+				if ck.Name == "LID" {
+					memLID = ck.Value
+				} else if ck.Name == "SID_kns_new" {
+					memSID = ck.Value
+				}
+			}
+			if cfgLID != "" && cfgSID != "" && (cfgLID != memLID || cfgSID != memSID) {
+				c.injectCookiesFromMap(cookieMap)
+				c.clearAllTurnPageTokens()
+				if verifyAdvSearch() {
+					return nil
+				}
 			}
 		}
 	}
@@ -288,15 +328,20 @@ func (c *CnkiClient) ensureSession() error {
 }
 
 func (c *CnkiClient) persistCookies(username, password string) error {
-	cfg := LoadConfig()
 	cookieMap := c.exportCookiesToMap()
 	c.injectCookiesFromMap(cookieMap)
-	cfg["cnki_cookies"] = cookieMap
-	cfg["cnki_last_auth"] = time.Now().Format("2006-01-02 15:04:05")
-	if username != "" && password != "" {
-		SetCredentials(cfg, username, password)
+	if cnkiClient != nil && cnkiClient != c {
+		cnkiClient.injectCookiesFromMap(cookieMap)
+		cnkiClient.clearAllTurnPageTokens()
 	}
-	return SaveConfig(cfg)
+	return UpdateConfig(func(cfg Config) error {
+		cfg["cnki_cookies"] = cookieMap
+		cfg["cnki_last_auth"] = time.Now().Format("2006-01-02 15:04:05")
+		if username != "" && password != "" {
+			SetCredentials(cfg, username, password)
+		}
+		return nil
+	})
 }
 
 // ---- CNKI burst-control throttling ----
@@ -387,6 +432,10 @@ func reloginFresh() (*CnkiClient, error) {
 
 	fresh := NewCnkiClient()
 	if err := fresh.login(username, password); err != nil {
+		var chErr *AuthChallengeError
+		if errors.As(err, &chErr) && chErr.Pending != nil {
+			setPendingAuth(chErr.Pending)
+		}
 		return nil, err
 	}
 
@@ -404,10 +453,16 @@ func reloginFresh() (*CnkiClient, error) {
 
 	cookieMap := fresh.exportCookiesToMap()
 	fresh.injectCookiesFromMap(cookieMap)
-	cfg["cnki_cookies"] = cookieMap
-	cfg["cnki_last_auth"] = time.Now().Format("2006-01-02 15:04:05")
-	SetCredentials(cfg, username, password)
-	if err := SaveConfig(cfg); err != nil {
+	if cnkiClient != nil {
+		cnkiClient.injectCookiesFromMap(cookieMap)
+		cnkiClient.clearAllTurnPageTokens()
+	}
+	if err := UpdateConfig(func(cfg Config) error {
+		cfg["cnki_cookies"] = cookieMap
+		cfg["cnki_last_auth"] = time.Now().Format("2006-01-02 15:04:05")
+		SetCredentials(cfg, username, password)
+		return nil
+	}); err != nil {
 		log.Printf("CNKI relogin: failed to save config: %v\n", err)
 	}
 	lastReloginAt = time.Now()
@@ -420,6 +475,7 @@ func (c *CnkiClient) login(username string, password string) error {
 
 	loginClient := NewWosLoginClientWithJar(username, password, c.session.Jar)
 	loginClient.service = "cnki"
+	defer loginClient.client.CloseIdleConnections()
 
 	req, _ := http.NewRequest("GET", "https://fsso.cnki.net", nil)
 	req.Header.Set("User-Agent", userAgent)
@@ -465,17 +521,24 @@ func (c *CnkiClient) login(username string, password string) error {
 		return fmt.Errorf("CNKI SSO failed: %w", err)
 	}
 
-	return c.finishLoginAfterSSOWithTracker(resp, finalDoc, loginClient.cookieTracker)
+	return c.finishLoginAfterSSOWithClient(resp, finalDoc, loginClient)
 }
 
 func (c *CnkiClient) finishLoginAfterSSO(resp *http.Response, finalDoc *goquery.Document) error {
-	return c.finishLoginAfterSSOWithTracker(resp, finalDoc, nil)
+	return c.finishLoginAfterSSOWithClient(resp, finalDoc, nil)
 }
 
-func (c *CnkiClient) finishLoginAfterSSOWithTracker(resp *http.Response, finalDoc *goquery.Document, tracker *ssoCookieTracker) error {
+func (c *CnkiClient) finishLoginAfterSSOWithClient(resp *http.Response, finalDoc *goquery.Document, loginClient *WosLoginClient) error {
+	if resp == nil || resp.Request == nil {
+		return errors.New("empty CNKI SSO response")
+	}
 	finalURL := resp.Request.URL.String()
 	if isCasDynamicCodePage(finalURL, finalDoc) {
-		loginClient := NewWosLoginClient("", "")
+		if loginClient == nil {
+			cfg := LoadConfig()
+			user, pwd := GetCredentials(cfg)
+			loginClient = NewWosLoginClientWithJar(user, pwd, c.session.Jar)
+		}
 		loginClient.service = "cnki"
 		loginClient.client.Jar = c.session.Jar
 		p := buildDynamicPending(loginClient, finalURL, finalDoc)
@@ -501,12 +564,22 @@ func (c *CnkiClient) finishLoginAfterSSOWithTracker(resp *http.Response, finalDo
 	reqFSSO.Header.Set("User-Agent", userAgent)
 	reqFSSO.Header.Set("Referer", "https://fsso.cnki.net/Shibboleth.sso/SAML2/POST")
 	if respF, errF := c.session.Do(reqFSSO); errF == nil {
-		io.Copy(io.Discard, respF.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(respF.Body, 4<<20))
 		respF.Body.Close()
 		log.Println("CNKI fsso callback done (LID/Ecp_ClientId acquired)")
 	}
 
+	var tracker *ssoCookieTracker
+	if loginClient != nil {
+		tracker = loginClient.cookieTracker
+	}
 	captureSSOCookiesWithTracker(c.session.Jar, tracker)
+
+	cookieMap := c.exportCookiesToMap()
+	lid, _ := cookieMap["LID"].(string)
+	if strings.TrimSpace(lid) == "" {
+		return errors.New("CNKI SSO 回调完成但未获取到有效 LID 登录凭证，请检查网络或重新登录")
+	}
 	log.Println("CNKI login successful!")
 	return nil
 }
@@ -561,6 +634,18 @@ func selectCnkiIdentityProvider(client *http.Client, discoveryURL, entityID stri
 	return client.Do(req)
 }
 
+func decodeBoundedImage(raw []byte, maxDim, maxPixels int) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxDim || cfg.Height > maxDim || int64(cfg.Width)*int64(cfg.Height) > int64(maxPixels) {
+		return nil, fmt.Errorf("image dimensions %dx%d exceed safe limits", cfg.Width, cfg.Height)
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	return img, err
+}
+
 // solveCaptcha solves CNKI slider captcha using image processing.
 // Pure Go port of the Python OpenCV-based solver (_solve_slider + _do_captcha_verify).
 func solveCaptcha(session *http.Client, ident, captchaID string) bool {
@@ -570,14 +655,17 @@ func solveCaptcha(session *http.Client, ident, captchaID string) bool {
 
 	dataGet := map[string]interface{}{
 		"captchaType": "blockPuzzle",
-		"clientUid":   fmt.Sprintf("slider-uuid-%d", time.Now().UnixMilli()),
+		"clientUid":   newClientUID(),
 		"ident":       ident,
 		"captchaId":   captchaID,
 		"ts":          time.Now().UnixMilli(),
 	}
 
 	jsonData, _ := json.Marshal(dataGet)
-	req, _ := http.NewRequest("POST", "https://kns.cnki.net/verify-api/get", bytes.NewBuffer(jsonData))
+	req, errReq := http.NewRequest("POST", "https://kns.cnki.net/verify-api/get", bytes.NewBuffer(jsonData))
+	if errReq != nil {
+		return false
+	}
 	req.Header.Set("Content-Type", "application/json;charset=UTF-8")
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Origin", "https://kns.cnki.net")
@@ -589,7 +677,7 @@ func solveCaptcha(session *http.Client, ident, captchaID string) bool {
 		return false
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 
 	var result map[string]interface{}
 	json.Unmarshal(body, &result)
@@ -608,8 +696,8 @@ func solveCaptcha(session *http.Client, ident, captchaID string) bool {
 		secretKey = token[:16]
 	}
 
-	if bgB64 == "" || sliderB64 == "" {
-		log.Println("Captcha images missing")
+	if bgB64 == "" || sliderB64 == "" || secretKey == "" {
+		log.Println("Captcha images or secretKey missing")
 		return false
 	}
 
@@ -624,12 +712,12 @@ func solveCaptcha(session *http.Client, ident, captchaID string) bool {
 		return false
 	}
 
-	bgImg, _, err := image.Decode(bytes.NewReader(bgBytes))
+	bgImg, err := decodeBoundedImage(bgBytes, 2048, 1_000_000)
 	if err != nil {
 		log.Println("Failed to decode bg image format:", err)
 		return false
 	}
-	sliderImg, _, err := image.Decode(bytes.NewReader(sliderBytes))
+	sliderImg, err := decodeBoundedImage(sliderBytes, 2048, 1_000_000)
 	if err != nil {
 		log.Println("Failed to decode slider image format:", err)
 		return false
@@ -642,6 +730,9 @@ func solveCaptcha(session *http.Client, ident, captchaID string) bool {
 		x := offsetX + adj
 		pointStr := fmt.Sprintf(`{"x":%d,"y":5.0}`, x)
 		encrypted := encryptAESECB(pointStr, secretKey)
+		if encrypted == "" {
+			continue
+		}
 
 		checkData := map[string]interface{}{
 			"captchaType": "blockPuzzle",
@@ -649,12 +740,15 @@ func solveCaptcha(session *http.Client, ident, captchaID string) bool {
 			"token":       token,
 			"ident":       ident,
 			"captchaId":   captchaID,
-			"clientUid":   fmt.Sprintf("slider-uuid-%d", time.Now().UnixMilli()),
+			"clientUid":   newClientUID(),
 			"ts":          time.Now().UnixMilli(),
 		}
 
 		checkJSON, _ := json.Marshal(checkData)
-		reqCheck, _ := http.NewRequest("POST", "https://kns.cnki.net/verify-api/web/check", bytes.NewBuffer(checkJSON))
+		reqCheck, errReq := http.NewRequest("POST", "https://kns.cnki.net/verify-api/web/check", bytes.NewBuffer(checkJSON))
+		if errReq != nil {
+			continue
+		}
 		reqCheck.Header.Set("Content-Type", "application/json;charset=UTF-8")
 		reqCheck.Header.Set("User-Agent", userAgent)
 		reqCheck.Header.Set("Origin", "https://kns.cnki.net")
@@ -664,7 +758,7 @@ func solveCaptcha(session *http.Client, ident, captchaID string) bool {
 		if err != nil {
 			continue
 		}
-		bodyCheck, _ := io.ReadAll(respCheck.Body)
+		bodyCheck, _ := io.ReadAll(io.LimitReader(respCheck.Body, 1<<20))
 		respCheck.Body.Close()
 
 		var checkResult map[string]interface{}
@@ -710,6 +804,50 @@ func pointListJSON(points [][2]int) string {
 // runClickWordSolver shells out to the Python clickWord solver.
 // Returns click points in word-list order.
 func runClickWordSolver(imgBytes []byte, wordList []string) ([][2]int, error) {
+	if len(wordList) == 0 || len(wordList) > 16 {
+		return nil, fmt.Errorf("invalid clickword wordList length: %d", len(wordList))
+	}
+	safeWords := make([]string, 0, len(wordList))
+	for _, w := range wordList {
+		w = strings.TrimSpace(w)
+		if w == "" || len([]rune(w)) > 16 || strings.HasPrefix(w, "-") {
+			return nil, fmt.Errorf("rejected unsafe clickword wordList token")
+		}
+		safeWords = append(safeWords, w)
+	}
+
+	pyCmd := os.Getenv("CNKI_PYTHON")
+	if pyCmd == "" {
+		pyCmd = "python"
+	}
+	// locate the solver script: CNKI_SOLVER_DIR env, executable dir, then cwd
+	solverPath := ""
+	if d := os.Getenv("CNKI_SOLVER_DIR"); d != "" {
+		candidate := filepath.Join(d, "clickword_solver.py")
+		if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
+			solverPath = candidate
+		}
+	}
+	if solverPath == "" {
+		if exe, err := os.Executable(); err == nil {
+			candidate := filepath.Join(filepath.Dir(exe), "clickword_solver.py")
+			if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
+				solverPath = candidate
+			}
+		}
+	}
+	if solverPath == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			candidate := filepath.Join(cwd, "clickword_solver.py")
+			if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
+				solverPath = candidate
+			}
+		}
+	}
+	if solverPath == "" {
+		return nil, fmt.Errorf("clickword_solver.py not found")
+	}
+
 	tmp, err := os.CreateTemp("", "clickword_*.jpg")
 	if err != nil {
 		return nil, err
@@ -722,25 +860,7 @@ func runClickWordSolver(imgBytes []byte, wordList []string) ([][2]int, error) {
 	}
 	tmp.Close()
 
-	pyCmd := os.Getenv("CNKI_PYTHON")
-	if pyCmd == "" {
-		pyCmd = "python"
-	}
-	// locate the solver script: CNKI_SOLVER_DIR env, executable dir, then cwd
-	solverPath := "clickword_solver.py"
-	if d := os.Getenv("CNKI_SOLVER_DIR"); d != "" {
-		solverPath = filepath.Join(d, "clickword_solver.py")
-	} else if exe, err := os.Executable(); err == nil {
-		exeDir := filepath.Dir(exe)
-		if fi, err := os.Stat(filepath.Join(exeDir, "clickword_solver.py")); err == nil && !fi.IsDir() {
-			solverPath = filepath.Join(exeDir, "clickword_solver.py")
-		} else if cwd, err := os.Getwd(); err == nil {
-			if fi, err := os.Stat(filepath.Join(cwd, "clickword_solver.py")); err == nil && !fi.IsDir() {
-				solverPath = filepath.Join(cwd, "clickword_solver.py")
-			}
-		}
-	}
-	args := append([]string{solverPath, imgPath}, wordList...)
+	args := append([]string{solverPath, imgPath}, safeWords...)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, pyCmd, args...)
@@ -802,16 +922,16 @@ func solveClickWord(session *http.Client, ident, captchaID, returnUrl string) bo
 		return false
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 
 	var result map[string]interface{}
 	if err := json.Unmarshal(body, &result); err != nil {
-		log.Printf("clickWord get bad JSON: %v\n%s\n", err, body)
+		log.Printf("clickWord get bad JSON: %v (%s)\n", err, truncateRunes(string(body), 220))
 		return false
 	}
 	data, ok := result["data"].(map[string]interface{})
 	if !ok {
-		log.Printf("clickWord data missing: %s\n", body)
+		log.Printf("clickWord data missing: %s\n", truncateRunes(string(body), 220))
 		return false
 	}
 
@@ -826,7 +946,7 @@ func solveClickWord(session *http.Client, ident, captchaID, returnUrl string) bo
 		return false
 	}
 	if bgB64 == "" {
-		log.Printf("clickWord data incomplete (no image): %s\n", body)
+		log.Printf("clickWord data incomplete (no image): %s\n", truncateRunes(string(body), 220))
 		return false
 	}
 
@@ -845,7 +965,7 @@ func solveClickWord(session *http.Client, ident, captchaID, returnUrl string) bo
 		}
 	}
 	if len(wordList) == 0 {
-		log.Printf("clickWord wordList empty: %s\n", body)
+		log.Printf("clickWord wordList empty: %s\n", truncateRunes(string(body), 220))
 		return false
 	}
 	log.Printf("clickWord wordList: %v\n", wordList)
@@ -882,19 +1002,29 @@ func solveClickWord(session *http.Client, ident, captchaID, returnUrl string) bo
 		return false
 	}
 	defer respCheck.Body.Close()
-	bodyCheck, _ := io.ReadAll(respCheck.Body)
+	bodyCheck, _ := io.ReadAll(io.LimitReader(respCheck.Body, 1<<20))
 	var checkResult map[string]interface{}
 	json.Unmarshal(bodyCheck, &checkResult)
 	if success, ok := checkResult["success"].(bool); ok && success {
 		log.Printf("clickWord CAPTCHA bypass success!\n")
 		return true
 	}
-	log.Printf("clickWord check rejected: %s\n", bodyCheck)
+	log.Printf("clickWord check rejected: %s\n", truncateRunes(string(bodyCheck), 220))
 	return false
 }
 
-// Search performs a CNKI literature search.
+// Search performs a CNKI literature search and returns up to limit results.
 func (c *CnkiClient) Search(query, searchType string, limit int) ([]CnkiResult, error) {
+	page, err := c.SearchMultiPage(query, searchType, limit)
+	if err != nil {
+		return nil, err
+	}
+	return page.Results, nil
+}
+
+// SearchMultiPage aggregates sequential CNKI pages up to limit (max 100) while
+// preserving the true Total hit count and HasMore flag reported by CNKI.
+func (c *CnkiClient) SearchMultiPage(query, searchType string, limit int) (CnkiSearchPage, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -903,14 +1033,22 @@ func (c *CnkiClient) Search(query, searchType string, limit int) ([]CnkiResult, 
 	}
 	pageSize := normalizeCnkiPageSize(limit)
 	var all []CnkiResult
+	total := 0
+	lastHasMore := false
+	lastPage := 0
 	for page := 1; len(all) < limit && page <= 10; page++ {
 		res, err := c.SearchPage(query, searchType, page, pageSize)
 		if err != nil {
 			if len(all) > 0 {
 				break
 			}
-			return nil, err
+			return CnkiSearchPage{}, err
 		}
+		lastPage = page
+		if res.Total > total {
+			total = res.Total
+		}
+		lastHasMore = res.HasMore
 		if len(res.Results) == 0 {
 			break
 		}
@@ -919,10 +1057,28 @@ func (c *CnkiClient) Search(query, searchType string, limit int) ([]CnkiResult, 
 			break
 		}
 	}
-	if len(all) > limit {
+	truncated := len(all) > limit
+	if truncated {
 		all = all[:limit]
 	}
-	return all, nil
+	hasMore := lastHasMore || truncated
+	if total > 0 {
+		hasMore = len(all) < total
+	}
+	nextPage := lastPage + 1
+	if truncated && lastPage > 0 {
+		// Last fetched page was partially truncated to respect limit; resume from it so no records are skipped.
+		nextPage = lastPage
+	}
+	return CnkiSearchPage{
+		Results:      all,
+		Total:        total,
+		Page:         1,
+		PageSize:     len(all),
+		NextPage:     nextPage,
+		NextPageSize: pageSize,
+		HasMore:      hasMore,
+	}, nil
 }
 
 func extractCnkiTurnPageToken(doc *goquery.Document) string {
@@ -979,6 +1135,12 @@ func (c *CnkiClient) clearTurnPageToken(key string) {
 	if c.turnPages != nil {
 		delete(c.turnPages, key)
 	}
+	c.turnMu.Unlock()
+}
+
+func (c *CnkiClient) clearAllTurnPageTokens() {
+	c.turnMu.Lock()
+	c.turnPages = nil
 	c.turnMu.Unlock()
 }
 
@@ -1044,6 +1206,17 @@ func (c *CnkiClient) SearchPage(query, searchType string, page, pageSize int) (C
 	return res, err
 }
 
+func classifyCnkiSearchRedirectError(finalURL string) error {
+	lower := strings.ToLower(strings.TrimSpace(finalURL))
+	if strings.Contains(lower, "verify/home") {
+		return fmt.Errorf("知网检索触发安全验证页（verify/home），请稍后重试或重新登录刷新会话")
+	}
+	if strings.Contains(lower, "login.cnki.net") || strings.Contains(lower, "/login") {
+		return fmt.Errorf("知网会话已失效并跳转至登录页，请重新登录 CNKI")
+	}
+	return nil
+}
+
 func (c *CnkiClient) searchPageOnce(query, stCode string, page, pageSize, reqPageSize int, turnPage, turnKey string) (CnkiSearchPage, error) {
 	// Serialize search POSTs process-wide (burst control).
 	throttleCnkiSearch()
@@ -1089,7 +1262,7 @@ func (c *CnkiClient) searchPageOnce(query, stCode string, page, pageSize, reqPag
 	var resp *http.Response
 
 	var currentCaptchaID string
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 4; attempt++ {
 		targetURL := "https://kns.cnki.net/kns8s/brief/grid"
 		if currentCaptchaID != "" {
 			targetURL += "?captchaId=" + currentCaptchaID
@@ -1156,10 +1329,11 @@ func (c *CnkiClient) searchPageOnce(query, stCode string, page, pageSize, reqPag
 					}
 					if solved {
 						lastCaptchaSolveTime = time.Now()
-
-						cfg := LoadConfig()
-						cfg["cnki_cookies"] = c.exportCookiesToMap()
-						SaveConfig(cfg)
+						cm := c.exportCookiesToMap()
+						_ = UpdateConfig(func(cfg Config) error {
+							cfg["cnki_cookies"] = cm
+							return nil
+						})
 					} else {
 						log.Println("CAPTCHA bypass failed after all attempts")
 					}
@@ -1195,9 +1369,11 @@ func (c *CnkiClient) searchPageOnce(query, stCode string, page, pageSize, reqPag
 					}
 					if solved {
 						lastCaptchaSolveTime = time.Now()
-						cfg := LoadConfig()
-						cfg["cnki_cookies"] = c.exportCookiesToMap()
-						SaveConfig(cfg)
+						cm := c.exportCookiesToMap()
+						_ = UpdateConfig(func(cfg Config) error {
+							cfg["cnki_cookies"] = cm
+							return nil
+						})
 					} else {
 						log.Println("clickWord CAPTCHA bypass failed after all attempts")
 					}
@@ -1208,13 +1384,18 @@ func (c *CnkiClient) searchPageOnce(query, stCode string, page, pageSize, reqPag
 			continue
 		}
 
-		if resp.StatusCode == 200 {
-			break
-		}
+		// Non-captcha response (200 OK or non-retryable HTTP error like 429/5xx):
+		// stop immediately instead of hammering CNKI with zero backoff.
+		break
 	}
 
-	if resp != nil && resp.StatusCode == 403 {
-		return CnkiSearchPage{}, fmt.Errorf("Retry request failed with status 403")
+	if resp != nil && resp.StatusCode != http.StatusOK {
+		return CnkiSearchPage{}, fmt.Errorf("CNKI search returned HTTP %d", resp.StatusCode)
+	}
+	if resp != nil && resp.Request != nil && resp.Request.URL != nil {
+		if redirErr := classifyCnkiSearchRedirectError(resp.Request.URL.String()); redirErr != nil {
+			return CnkiSearchPage{}, redirErr
+		}
 	}
 
 	if len(body) == 0 {
@@ -1299,10 +1480,14 @@ func (c *CnkiClient) searchPageOnce(query, stCode string, page, pageSize, reqPag
 			abstract = strings.TrimSpace(absElem.Text())
 		}
 
-		resultURL := href
-		if strings.HasPrefix(resultURL, "/") {
+		resultURL := strings.TrimSpace(href)
+		if resultURL == "" || strings.HasPrefix(strings.ToLower(resultURL), "javascript:") {
+			resultURL = ""
+		} else if strings.HasPrefix(resultURL, "//") {
+			resultURL = "https:" + resultURL
+		} else if strings.HasPrefix(resultURL, "/") {
 			resultURL = "https://kns.cnki.net" + resultURL
-		} else if !strings.HasPrefix(resultURL, "http") {
+		} else if !strings.HasPrefix(resultURL, "http://") && !strings.HasPrefix(resultURL, "https://") {
 			resultURL = "https://kns.cnki.net/kns8s/" + resultURL
 		}
 
@@ -1393,31 +1578,38 @@ func (c *CnkiClient) FetchDetailPageHTML(urlStr string) (string, error) {
 	blocked := strings.Contains(finalURL, "verify/home") || (resp != nil && resp.StatusCode == 403) ||
 		strings.Contains(string(body), "/verify/cnki.ico")
 
-	unlockedCaptchaMu.Lock()
-	knownCap, known := unlockedCaptcha[urlStr]
-	unlockedCaptchaMu.Unlock()
-	if known && knownCap != "" {
-		sep := "&"
-		if !strings.Contains(urlStr, "?") {
-			sep = "?"
-		}
-		req2, _ := http.NewRequest("GET", urlStr+sep+"captchaId="+knownCap, nil)
-		req2.Header.Set("User-Agent", userAgent)
-		req2.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-		req2.Header.Set("Referer", "https://kns.cnki.net/kns8s/defaultresult/index")
-		if resp2, err2 := c.session.Do(req2); err2 == nil {
-			b2, _ := io.ReadAll(resp2.Body)
-			resp2.Body.Close()
-			f2 := resp2.Request.URL.String()
-			if resp2.StatusCode == 200 && !strings.Contains(f2, "verify/home") {
-				return string(b2), nil
+	if blocked {
+		unlockedCaptchaMu.Lock()
+		knownCap, known := unlockedCaptcha[urlStr]
+		unlockedCaptchaMu.Unlock()
+		if known && knownCap != "" {
+			sep := "&"
+			if !strings.Contains(urlStr, "?") {
+				sep = "?"
+			}
+			req2, errReq2 := http.NewRequest("GET", urlStr+sep+"captchaId="+knownCap, nil)
+			if errReq2 == nil {
+				req2.Header.Set("User-Agent", userAgent)
+				req2.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+				req2.Header.Set("Referer", "https://kns.cnki.net/kns8s/defaultresult/index")
+				if resp2, err2 := c.session.Do(req2); err2 == nil {
+					b2, _ := io.ReadAll(io.LimitReader(resp2.Body, 16<<20))
+					resp2.Body.Close()
+					f2 := resp2.Request.URL.String()
+					if resp2.StatusCode == 200 && !strings.Contains(f2, "verify/home") {
+						return string(b2), nil
+					}
+				}
 			}
 		}
 	}
 
 	for round := 0; blocked && round < 5; round++ {
 		if round > 0 {
-			req, _ := http.NewRequest("GET", urlStr, nil)
+			req, errReq := http.NewRequest("GET", urlStr, nil)
+			if errReq != nil {
+				break
+			}
 			req.Header.Set("User-Agent", userAgent)
 			req.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
 			req.Header.Set("Referer", "https://kns.cnki.net/kns8s/defaultresult/index")
@@ -1425,7 +1617,7 @@ func (c *CnkiClient) FetchDetailPageHTML(urlStr string) (string, error) {
 			if err != nil {
 				break
 			}
-			body, _ = io.ReadAll(resp.Body)
+			body, _ = io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 			resp.Body.Close()
 			finalURL = resp.Request.URL.String()
 			if !strings.Contains(finalURL, "verify/home") {
@@ -1470,17 +1662,23 @@ func (c *CnkiClient) FetchDetailPageHTML(urlStr string) (string, error) {
 
 		if len(mCap) > 1 {
 			unlockedCaptchaMu.Lock()
+			if len(unlockedCaptcha) >= 256 {
+				unlockedCaptcha = make(map[string]string)
+			}
 			unlockedCaptcha[urlStr] = mCap[1]
 			unlockedCaptchaMu.Unlock()
 		}
 
-		req2, _ := http.NewRequest("GET", urlStr, nil)
+		req2, errReq2 := http.NewRequest("GET", urlStr, nil)
+		if errReq2 != nil {
+			break
+		}
 		req2.Header.Set("User-Agent", userAgent)
 		req2.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
 		req2.Header.Set("Referer", "https://kns.cnki.net/kns8s/defaultresult/index")
 		resp2, err2 := c.session.Do(req2)
 		if err2 == nil {
-			b2, _ := io.ReadAll(resp2.Body)
+			b2, _ := io.ReadAll(io.LimitReader(resp2.Body, 16<<20))
 			resp2.Body.Close()
 			f2 := resp2.Request.URL.String()
 			if resp2.StatusCode == 200 && !strings.Contains(f2, "verify/home") {
@@ -1493,6 +1691,12 @@ func (c *CnkiClient) FetchDetailPageHTML(urlStr string) (string, error) {
 
 	if blocked {
 		return "", fmt.Errorf("article page protected by captcha and automatic bypass was unsuccessful")
+	}
+	if resp != nil && resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("CNKI detail page returned HTTP %d", resp.StatusCode)
+	}
+	if redirErr := classifyCnkiSearchRedirectError(finalURL); redirErr != nil {
+		return "", redirErr
 	}
 
 	return string(body), nil
@@ -1570,7 +1774,7 @@ func ParseContentDispositionFilename(headerVal string) string {
 	reUTF8 := regexp.MustCompile(`(?i)filename\*\s*=\s*(?:utf-8''|UTF-8'')([^;]+)`)
 	if m := reUTF8.FindStringSubmatch(headerVal); len(m) > 1 {
 		raw := strings.Trim(strings.TrimSpace(m[1]), `"'`)
-		if unescaped, err := url.QueryUnescape(raw); err == nil && unescaped != "" {
+		if unescaped, err := url.PathUnescape(raw); err == nil && unescaped != "" {
 			return sanitizeFilename(unescaped)
 		}
 		return sanitizeFilename(raw)
@@ -1584,7 +1788,7 @@ func ParseContentDispositionFilename(headerVal string) string {
 			raw = m[3]
 		}
 		raw = strings.Trim(strings.TrimSpace(raw), `"'`)
-		if unescaped, err := url.QueryUnescape(raw); err == nil && unescaped != "" {
+		if unescaped, err := url.PathUnescape(raw); err == nil && unescaped != "" {
 			return sanitizeFilename(unescaped)
 		}
 		return sanitizeFilename(raw)
@@ -1595,9 +1799,21 @@ func ParseContentDispositionFilename(headerVal string) string {
 
 func sanitizeFilename(name string) string {
 	name = strings.TrimSpace(name)
-	name = regexp.MustCompile(`[\\/:*?"<>|\r\n\t]`).ReplaceAllString(name, "_")
-	name = strings.Trim(name, ". ")
-	return name
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte('_')
+			continue
+		}
+		switch r {
+		case '\\', '/', ':', '*', '?', '"', '<', '>', '|':
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.Trim(b.String(), ". ")
 }
 
 func sanitizeCookieHeaderValue(v string) string {
@@ -1625,10 +1841,21 @@ func redactURLForLog(raw string) string {
 }
 
 func (c *CnkiClient) buildDownloadCookieHeader() string {
+	cookieMap := make(map[string]interface{})
 	cfg := LoadConfig()
-	cookieMap, _ := cfg["cnki_cookies"].(map[string]interface{})
-	if cookieMap == nil {
-		cookieMap = c.exportCookiesToMap()
+	if diskMap, ok := cfg["cnki_cookies"].(map[string]interface{}); ok {
+		for k, v := range diskMap {
+			if vs, ok2 := v.(string); ok2 && vs != "" {
+				cookieMap[k] = vs
+			}
+		}
+	}
+	// Overlay live in-memory jar cookies so freshly refreshed sessions work even
+	// when config.json has an empty {} map or older values.
+	for k, v := range c.exportCookiesToMap() {
+		if vs, ok := v.(string); ok && vs != "" {
+			cookieMap[k] = vs
+		}
 	}
 
 	lid, _ := cookieMap["LID"].(string)
@@ -1694,8 +1921,21 @@ func (c *CnkiClient) DownloadPaper(ctx context.Context, targetURL, subfolder, de
 
 	rawCookies := c.buildDownloadCookieHeader()
 
+	safeCNKIDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			host = addr
+		}
+		h := strings.Trim(strings.ToLower(host), "[]")
+		if h == "cnki.net" || strings.HasSuffix(h, ".cnki.net") || h == "cnki.com.cn" || strings.HasSuffix(h, ".cnki.com.cn") {
+			dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+			return dialer.DialContext(ctx, network, addr)
+		}
+		return safeDownloadDialContext(ctx, network, addr)
+	}
+	dlTransport := newUTLSTransportWithDialer(safeCNKIDial)
 	downloadClient := &http.Client{
-		Transport: c.session.Transport,
+		Transport: dlTransport,
 		Timeout:   90 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
@@ -1703,14 +1943,19 @@ func (c *CnkiClient) DownloadPaper(ctx context.Context, targetURL, subfolder, de
 			}
 			if isCNKIURL(req.URL.String()) {
 				req.Header.Set("Cookie", rawCookies)
+				req.Header.Set("Referer", targetURL)
 			} else {
+				if err := validateDownloadURL(req.Context(), req.URL.String()); err != nil {
+					return fmt.Errorf("blocked unsafe download redirect: %w", err)
+				}
 				req.Header.Del("Cookie")
+				req.Header.Del("Referer")
 			}
 			req.Header.Set("User-Agent", userAgent)
-			req.Header.Set("Referer", targetURL)
 			return nil
 		},
 	}
+	defer downloadClient.CloseIdleConnections()
 
 	req, errReq := http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
 	if errReq != nil {

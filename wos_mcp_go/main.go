@@ -23,18 +23,47 @@ import (
 )
 
 var (
-	querySafeRe = regexp.MustCompile(`[^A-Za-z0-9 \-\*\?\.\'"\x{4e00}-\x{9fff}]`)
-	yearRangeRe = regexp.MustCompile(`^\d{4}$|^\d{4}-\d{4}$`)
-	docTypeRe   = regexp.MustCompile(`^[A-Za-z][A-Za-z \-]*$`)
-	wosIDRe     = regexp.MustCompile(`^WOS:[A-Z0-9]+$`)
-	cnkiClient  = NewCnkiClient()
+	querySafeRe      = regexp.MustCompile(`[^A-Za-z0-9 \-\*\?\.\'\"\(\)\x{4e00}-\x{9fff}]`)
+	redundantTSWrapRe = regexp.MustCompile(`(?i)^\s*TS\s*=\s*\((.*)\)\s*$`)
+	yearRangeRe      = regexp.MustCompile(`^\d{4}$|^\d{4}-\d{4}$`)
+	docTypeRe        = regexp.MustCompile(`^[A-Za-z][A-Za-z \-]*$`)
+	wosIDRe          = regexp.MustCompile(`^WOS:[A-Z0-9]+$`)
+	cnkiClient       = NewCnkiClient()
 )
 
+func hasBalancedParens(s string) bool {
+	depth := 0
+	for _, ch := range s {
+		if ch == '(' {
+			depth++
+		} else if ch == ')' {
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
 func sanitizeQuery(query string) (string, error) {
-	if strings.TrimSpace(query) == "" {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
 		return "", fmt.Errorf("query cannot be empty")
 	}
-	cleaned := querySafeRe.ReplaceAllString(query, " ")
+	// Strip redundant outer TS=(...) wrapper so callers passing a WoS field-tagged
+	// query don't end up with TS=(TS ...).
+	if m := redundantTSWrapRe.FindStringSubmatch(trimmed); len(m) > 1 && hasBalancedParens(m[1]) {
+		trimmed = strings.TrimSpace(m[1])
+	}
+	cleaned := querySafeRe.ReplaceAllString(trimmed, " ")
+	if !hasBalancedParens(cleaned) {
+		cleaned = strings.ReplaceAll(cleaned, "(", " ")
+		cleaned = strings.ReplaceAll(cleaned, ")", " ")
+	}
+	if strings.Count(cleaned, `"`)%2 != 0 {
+		cleaned = strings.ReplaceAll(cleaned, `"`, " ")
+	}
 	re := regexp.MustCompile(`\s+`)
 	cleaned = strings.TrimSpace(re.ReplaceAllString(cleaned, " "))
 	if cleaned == "" {
@@ -222,6 +251,16 @@ func main() {
 	overridePort := 0
 	for i := 1; i < len(os.Args); i++ {
 		arg := os.Args[i]
+		if strings.HasPrefix(arg, "--port=") {
+			val := strings.TrimPrefix(arg, "--port=")
+			p, err := strconv.Atoi(val)
+			if err != nil || p < 1 || p > 65535 {
+				fmt.Fprintf(os.Stderr, "invalid --port value %q (must be 1-65535)\n", val)
+				os.Exit(2)
+			}
+			overridePort = p
+			continue
+		}
 		switch arg {
 		case "--stdio":
 			forceStdio = true
@@ -230,12 +269,17 @@ func main() {
 		case "--no-http":
 			noHTTP = true
 		case "--port":
-			if i+1 < len(os.Args) {
-				if p, err := strconv.Atoi(os.Args[i+1]); err == nil && p > 0 && p <= 65535 {
-					overridePort = p
-				}
-				i++
+			if i+1 >= len(os.Args) {
+				fmt.Fprintln(os.Stderr, "--port requires a port number (1-65535)")
+				os.Exit(2)
 			}
+			p, err := strconv.Atoi(os.Args[i+1])
+			if err != nil || p < 1 || p > 65535 {
+				fmt.Fprintf(os.Stderr, "invalid --port value %q (must be 1-65535)\n", os.Args[i+1])
+				os.Exit(2)
+			}
+			overridePort = p
+			i++
 		case "--version", "-v":
 			fmt.Printf("%s v%s\n", appName, appVersion)
 			return
@@ -278,7 +322,7 @@ func main() {
 			log.Println("[Main] Running in lightweight stdio-only mode (--no-http).")
 		}
 
-		if forceStdio || isPiped {
+		if forceStdio || (!forceHeadless && isPiped) {
 			log.Println("[Stdio] Starting MCP server on stdio...")
 			if err := server.ServeStdio(sharedMCPServer()); err != nil {
 				log.Printf("[Stdio] Stdio session ended: %v\n", err)
@@ -306,6 +350,15 @@ func main() {
 
 const maxDebugLogBytes int64 = 2 << 20 // 2 MiB
 
+var activeLogFilePath string
+
+func currentLogFilePath() string {
+	if activeLogFilePath != "" {
+		return activeLogFilePath
+	}
+	return filepath.Join(filepath.Dir(ConfigPath), "debug.log")
+}
+
 // openLogFile opens the debug log file in append mode (rotating to debug.log.old
 // when exceeding maxDebugLogBytes) so prior sessions remain available for diagnosis.
 // Log output is written to logFile and os.Stderr, keeping os.Stdout clean for MCP JSON-RPC.
@@ -318,7 +371,11 @@ func openLogFile() *os.File {
 		candidates = append(candidates, filepath.Join(cwd, "debug.log"))
 	}
 	candidates = append(candidates, filepath.Join(os.TempDir(), "wos_mcp_go_debug.log"))
-	return openLogFileAt(candidates, maxDebugLogBytes)
+	f := openLogFileAt(candidates, maxDebugLogBytes)
+	if f != nil {
+		activeLogFilePath = f.Name()
+	}
+	return f
 }
 
 func openLogFileAt(candidates []string, maxBytes int64) *os.File {
@@ -326,14 +383,19 @@ func openLogFileAt(candidates []string, maxBytes int64) *os.File {
 		if dir := filepath.Dir(p); dir != "" {
 			_ = os.MkdirAll(dir, 0755)
 		}
-		if maxBytes > 0 {
-			if fi, err := os.Stat(p); err == nil && fi.Size() >= maxBytes {
+		if fi, err := os.Lstat(p); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				continue // Never follow symlinks when opening log files (prevents /tmp symlink attacks).
+			}
+			if maxBytes > 0 && fi.Size() >= maxBytes {
 				oldPath := p + ".old"
-				_ = os.Remove(oldPath)
-				_ = os.Rename(p, oldPath)
+				if oldInfo, oldErr := os.Lstat(oldPath); oldErr != nil || oldInfo.Mode()&os.ModeSymlink == 0 {
+					_ = os.Remove(oldPath)
+					_ = os.Rename(p, oldPath)
+				}
 			}
 		}
-		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err == nil {
 			return f
 		}
@@ -410,50 +472,73 @@ func getWosPaperDetailsHandler(ctx context.Context, request mcp.CallToolRequest)
 
 	log.Printf("[MCP] get_wos_paper_details called: wos_id=%s\n", wosId)
 
-	sid, cookies, err := ensureWosSession()
-	if err != nil {
-		log.Printf("[MCP Error] get_wos_paper_details ensureWosSession failed: %v\n", err)
-		return mcp.NewToolResultError(fmt.Sprintf("Session error: %v", err)), nil
+	var body []byte
+	for attempt := 0; attempt < 2; attempt++ {
+		sid, cookies, err := ensureWosSession()
+		if err != nil {
+			log.Printf("[MCP Error] get_wos_paper_details ensureWosSession failed: %v\n", err)
+			return mcp.NewToolResultError(fmt.Sprintf("Session error: %v", err)), nil
+		}
+
+		reqURL := fmt.Sprintf("https://www.webofscience.com/api/wosnx/core/runQuerySearch?SID=%s", sid)
+		payload := map[string]interface{}{
+			"product":     "WOSCC",
+			"searchMode":  "general",
+			"viewType":    "search",
+			"serviceMode": "summary",
+			"search": map[string]interface{}{
+				"mode":     "general",
+				"database": "WOSCC",
+				"query":    []map[string]interface{}{{"rowField": "UT", "rowText": wosId}},
+			},
+			"retrieve": map[string]interface{}{
+				"first":   1,
+				"count":   1,
+				"history": false,
+				"jcr":     true,
+				"sort":    "relevance",
+				"locale":  "en",
+			},
+		}
+
+		data, _ := json.Marshal(payload)
+		req, err := http.NewRequestWithContext(ctx, "POST", reqURL, bytes.NewBuffer(data))
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		req.Header.Set("User-Agent", userAgent)
+		req.Header.Set("Origin", "https://www.webofscience.com")
+		req.Header.Set("Referer", "https://www.webofscience.com/wos/woscc/summary")
+		req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
+		req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
+		addWosCookies(req, cookies)
+
+		client := &http.Client{Timeout: 15 * time.Second, Transport: newUTLSTransport()}
+		resp, err := client.Do(req)
+		if err != nil {
+			client.CloseIdleConnections()
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		body, err = io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		client.CloseIdleConnections()
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		expired := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+			strings.Contains(string(body), "Server.sessionExpired")
+		if expired {
+			invalidateWosSID()
+			if attempt == 0 {
+				continue
+			}
+			return mcp.NewToolResultError(fmt.Sprintf("WoS details request failed (HTTP %d, session expired)", resp.StatusCode)), nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			return mcp.NewToolResultError(fmt.Sprintf("WoS details request failed (HTTP %d)", resp.StatusCode)), nil
+		}
+		break
 	}
-
-	url := fmt.Sprintf("https://www.webofscience.com/api/wosnx/core/runQuerySearch?SID=%s", sid)
-	payload := map[string]interface{}{
-		"product":     "WOSCC",
-		"searchMode":  "general",
-		"viewType":    "search",
-		"serviceMode": "summary",
-		"search": map[string]interface{}{
-			"mode":     "general",
-			"database": "WOSCC",
-			"query":    []map[string]interface{}{{"rowField": "UT", "rowText": wosId}},
-		},
-		"retrieve": map[string]interface{}{
-			"first":   1,
-			"count":   1,
-			"history": false,
-			"jcr":     true,
-			"sort":    "relevance",
-			"locale":  "en",
-		},
-	}
-
-	data, _ := json.Marshal(payload)
-	req, _ := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(data))
-	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Origin", "https://www.webofscience.com")
-	req.Header.Set("Referer", "https://www.webofscience.com/wos/woscc/summary")
-	req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
-	req.Header.Set("Accept", "application/x-ndjson, application/json, text/plain, */*")
-	addWosCookies(req, cookies)
-
-	client := &http.Client{Timeout: 15 * time.Second, Transport: newUTLSTransport()}
-	resp, err := client.Do(req)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	parsedData, _ := parseWosResponse(body)
 
 	var recordsData map[string]interface{}
